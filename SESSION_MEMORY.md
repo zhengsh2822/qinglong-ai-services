@@ -44,6 +44,16 @@
   「重建守护 + 立即拉起」，否则用户点按钮就是只杀不启。
 - pidfile 必须记录守护循环自身 pid（循环第一行写 `$$`），否则 setsid 分叉后存活判断失真。
 
+## 2026-12-14 推送 GitHub 备份（凭据踩坑）
+
+- SSH 方式 `git@github.com` 报 `Permission denied (publickey)`：`~/.ssh/id_ed25519` 不被该账号接受，
+  本机 PATH 里甚至没有 ssh（git 用的是 Git for Windows 自带 ssh）。
+- 本机已登录 GitHub CLI：`gh auth status` → zhengsh2822，keyring 存储，scopes 含 repo。
+- 处理：`gh auth setup-git` 写入 credential helper，remote 改为 https 后 push 成功；
+  现 remote = `https://github.com/zhengsh2822/qinglong-ai-services.git`。
+- 本次推送提交：`71fe47c feat(0.1.5): 模型列表接口 + 服务自恢复（post-fs-data 保底 / watchdog 僵尸检测 / WebUI 保存重启轮询）`。
+
+
 ## 2026-12-14 Go vs Rust 选型评估（结论：保持 Go，不迁移）
 
 ### 用户诉求
