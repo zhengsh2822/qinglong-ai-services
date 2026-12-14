@@ -53,6 +53,27 @@
   现 remote = `https://github.com/zhengsh2822/qinglong-ai-services.git`。
 - 本次推送提交：`71fe47c feat(0.1.5): 模型列表接口 + 服务自恢复（post-fs-data 保底 / watchdog 僵尸检测 / WebUI 保存重启轮询）`。
 
+## 2026-12-15 更新 GitHub Releases（v0.1.5）
+
+### 前置修复
+- 主线最近两次 ci 失败，原因是 `gofmt -l` 列出 `models.go` / `models_test.go`（CI 有格式门禁）。
+- `gofmt -w` 修正后提交 `8b46f94`，go vet / go test 通过，ci 转绿。
+
+### 发布流程（沿用项目既有 CI，不手工传附件）
+- `release.yml` 由 tag `v*` 触发：测 → `bash build.sh`（QAS_OUT_DIR=workspace）→ softprops 发布。
+- 执行：`git tag -a v0.1.5 -m "..."` + `git push origin v0.1.5` → run 49329702103 成功。
+- Release v0.1.5（Latest）附件：
+  - `ksu_agent_core_v0.1.5.zip`（2,858,219）
+  - `agentcore-linux-amd64`（7,098,520）
+  - `agentcore-linux-arm64`（6,815,896）
+
+### 设备侧
+- 手机重启后 agentcore 自启正常（pid 1405），但 **KernelSU 的 su 已不可用**：
+  `/system/bin/su` 不存在、`/data/adb/ksu/bin/su` 对 shell 无权限、`adb root` 报 production builds。
+- 因此本次无法把 release zip 装进设备（不能 ksud install），按规则跳过，未做任何删除动作。
+- 待用户在管理器侧确认 root 状态后，再 `ksud module install` 该 zip 固化。
+
+
 
 ## 2026-12-14 Go vs Rust 选型评估（结论：保持 Go，不迁移）
 
