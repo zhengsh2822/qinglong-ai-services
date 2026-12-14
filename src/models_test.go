@@ -145,9 +145,9 @@ func TestParseModelsShapes(t *testing.T) {
 
 func TestNormalizeModelBase(t *testing.T) {
 	cases := map[string]string{
-		"api.deepseek.com/v1/": "https://api.deepseek.com/v1",
+		"api.deepseek.com/v1/":        "https://api.deepseek.com/v1",
 		" http://127.0.0.1:11434/v1 ": "http://127.0.0.1:11434/v1",
-		"": "",
+		"":                            "",
 	}
 	for in, want := range cases {
 		if got := normalizeModelBase(in); got != want {

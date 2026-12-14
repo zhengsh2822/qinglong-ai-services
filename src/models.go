@@ -47,7 +47,8 @@ func fetchLLMModels(baseURL, apiKey, protocol string) ([]LLMModelOption, error) 
 }
 
 // normalizeModelBase 补全协议头并去掉结尾斜杠；云端服务默认 https。
-func normalizeModelBase(raw string) string {	base := strings.TrimSpace(raw)
+func normalizeModelBase(raw string) string {
+	base := strings.TrimSpace(raw)
 	if base == "" {
 		return ""
 	}
