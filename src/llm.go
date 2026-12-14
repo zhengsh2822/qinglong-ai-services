@@ -41,7 +41,13 @@ func newLLMClient(cfg LLMConfig) *LLMClient {
 }
 
 func (c *LLMClient) protocol() string {
-	p := strings.ToLower(strings.TrimSpace(c.cfg.Protocol))
+	return normalizeProtocol(c.cfg.Protocol)
+}
+
+// normalizeProtocol 把配置里的各种写法归一成三选一。
+// 模型列表接口与聊天客户端共用，避免两处协议判断不一致。
+func normalizeProtocol(raw string) string {
+	p := strings.ToLower(strings.TrimSpace(raw))
 	switch p {
 	case ProtoAnthropic, "anthropic_messages", "claude":
 		return ProtoAnthropic

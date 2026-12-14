@@ -12,9 +12,11 @@ OUT_DIR = os.environ.get("QAS_OUT_DIR") or os.path.join(ROOT, "..")
 OUT = os.path.join(OUT_DIR, "apk_output", "ksu_agent_core_v%s.zip" % VERSION)
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 
-SKIP_DIRS = {"src", "tools", "deploy", "dist", "__pycache__", ".git", ".github"}
+SKIP_DIRS = {"src", "tools", "deploy", "dist", "__pycache__", ".git", ".github", ".screenshots"}
+# 开发文档与仓库元数据不进模块包（SESSION_MEMORY 含设备 ID 和调试记录，不应随包分发）
 SKIP_FILES = {"build.sh", "pack.py", "initrc/agentcore.rc.disabled",
-              "Dockerfile", "docker-compose.yml", ".gitignore"}
+              "Dockerfile", "docker-compose.yml", ".gitignore", ".gitattributes",
+              "README.md", "SESSION_MEMORY.md"}
 
 
 def skip(rel):

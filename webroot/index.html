@@ -87,6 +87,24 @@
   .picker-item:active{background:#1f2430}
   .picker-item.sel{color:var(--accent)}
   .picker-check{font-size:12px;color:var(--accent)}
+  /* 小按钮（服务商 / 档位 / 获取）：与输入框同高，不抢行宽 */
+  .picker.slim{flex:0 0 auto;min-width:0}
+  .picker.slim .picker-trigger{width:auto;white-space:nowrap;gap:6px;padding:9px 12px;font-size:13px}
+  button.mini{flex:0 0 auto;min-width:0;padding:9px 12px;font-size:13px;font-weight:400}
+  .field-row{display:flex;align-items:center;gap:8px}
+  .field-row>input{flex:1;min-width:0}
+  /* 窄按钮弹出的菜单：向右对齐并加宽，避免菜单只有按钮那么宽 */
+  .picker-menu.wide{left:auto;right:0;width:min(340px,calc(100vw - 28px))}
+  .picker-text{min-width:0;overflow:hidden}
+  .picker-text>div:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .picker-sub{font-size:11px;color:var(--muted);line-height:1.4;margin-top:2px;
+    white-space:normal;word-break:break-all}
+  .picker-group{font-size:11px;color:var(--muted);padding:8px 10px 2px}
+  .picker-search{width:100%;margin:2px 0 6px;padding:8px 10px;border-radius:8px;
+    border:1px solid var(--line);background:#0d0f13;color:var(--text);
+    font-size:13px;outline:none;font-family:inherit}
+  .picker-search:focus{border-color:var(--accent)}
+  .picker-empty{font-size:12px;color:var(--muted);padding:10px}
 </style>
 </head>
 <body>
@@ -169,19 +187,50 @@
 <div class="card">
   <h2>模型（OpenAI 兼容）</h2>
   <label>Base URL</label>
-  <input id="llmBaseUrl" placeholder="https://your-api-host/v1">
-  <label>API Key</label>
-  <input id="llmApiKey" type="password" placeholder="API Key">
-  <div class="row">
-    <div>
-      <label>模型名</label>
-      <input id="llmModel" placeholder="模型名">
-    </div>
-    <div>
-      <label>temperature（留空不传）</label>
-      <input id="llmTemperature" placeholder="MiMo 思考模式留空">
+  <div class="field-row">
+    <input id="llmBaseUrl" placeholder="https://your-api-host/v1">
+    <div class="picker slim">
+      <button type="button" class="picker-trigger" id="llmBaseTrigger">
+        <span>服务商</span>
+        <span class="picker-arrow">▾</span>
+      </button>
+      <div class="picker-menu wide" id="llmBaseMenu"></div>
     </div>
   </div>
+  <label>API Key</label>
+  <input id="llmApiKey" type="password" placeholder="API Key">
+  <label>API 协议</label>
+  <div class="picker">
+    <button type="button" class="picker-trigger" id="llmProtocolTrigger">
+      <span id="llmProtocolLabel">OpenAI Chat</span>
+      <span class="picker-arrow">▾</span>
+    </button>
+    <div class="picker-menu" id="llmProtocolMenu"></div>
+  </div>
+  <label>模型名</label>
+  <div class="field-row">
+    <input id="llmModel" placeholder="填好 URL 和 Key 后点右侧「获取」">
+    <div class="picker slim">
+      <button type="button" class="picker-trigger" id="llmModelTrigger">
+        <span id="llmModelFetchText">获取</span>
+        <span class="picker-arrow">▾</span>
+      </button>
+      <div class="picker-menu wide" id="llmModelMenu"></div>
+    </div>
+  </div>
+  <label>temperature（留空不传）</label>
+  <div class="field-row">
+    <input id="llmTemperature" placeholder="留空则不传；不确定就留空">
+    <div class="picker slim">
+      <button type="button" class="picker-trigger" id="llmTempTrigger">
+        <span>档位</span>
+        <span class="picker-arrow">▾</span>
+      </button>
+      <div class="picker-menu wide" id="llmTempMenu"></div>
+    </div>
+  </div>
+  <div class="hint">「获取」会按当前 Base URL / Key / 协议拉取服务商模型列表，选中后自动回填；
+    temperature 越低回答越固定，管理青龙建议 0 或 0.2。</div>
 </div>
 
 <div class="card">
@@ -231,6 +280,7 @@
 const CFG = '/data/adb/agentcore/config.json';
 const DATA = '/data/adb/agentcore';
 const SERVICE = 'agentcore';
+const MODULE_DIR = '/data/adb/modules/ksu_agent_core';
 
 // 同一个页面跑在两种形态下：
 //   KSU   —— 管理器注入 ksu.exec()，直接跑 root 命令读写 /data/adb/agentcore
@@ -278,6 +328,18 @@ async function apiFetch(path, opts){
   return ct.indexOf('application/json') >= 0 ? res.json() : res.text();
 }
 
+// 重启服务：优先走模块自带 action.sh（结束旧进程 + 重建 watchdog + 立即拉起）。
+// 老实现只 kill 旧进程、指望 watchdog 5 秒轮询拉起；watchdog 被系统回收后就再没人
+// 启动服务，表现就是「保存并重启」点了完全没反应。
+async function ksuRestart(){
+  return exec(
+    'D=' + MODULE_DIR + '; ' +
+    'if [ -f "$D/action.sh" ]; then sh "$D/action.sh"; else ' +
+    'PID=$(pidof ' + SERVICE + '); [ -n "$PID" ] && kill $PID; ' +
+    '[ -f "$D/service.sh" ] && sh "$D/service.sh"; fi'
+  );
+}
+
 // KSU 后端：沿用原来的 shell 命令，行为不变
 const ksuBackend = {
   mode: 'ksu',
@@ -293,8 +355,7 @@ const ksuBackend = {
     if (w.errno !== 0 || !String(w.stdout).includes('OK')) {
       throw new Error(w.stderr || w.stdout || '写入失败');
     }
-    // 服务由 watchdog 拉起；这里只结束旧进程触发重启
-    await exec('PID=$(pidof ' + SERVICE + '); [ -n "$PID" ] && kill $PID; sleep 1');
+    await ksuRestart();
   },
   async status(){
     const [pid, date] = await Promise.all([
@@ -327,7 +388,7 @@ const ksuBackend = {
     return r.stdout || r.stderr || '暂无审计记录';
   },
   async restart(){
-    await exec('PID=$(pidof ' + SERVICE + '); [ -n "$PID" ] && kill $PID; sleep 1');
+    await ksuRestart();
   }
 };
 
@@ -419,6 +480,8 @@ function fill(cfg){
   $('llmApiKey').value = llm.apiKey || '';
   $('llmModel').value = llm.model || '';
   $('llmTemperature').value = (llm.temperature === null || llm.temperature === undefined) ? '' : llm.temperature;
+  llmProtocol = normalizeProtocol(llm.protocol);
+  syncProtocolLabel();
   const ql = cfg.qinglong || {};
   $('qlBaseUrl').value = ql.baseUrl || '';
   $('qlToken').value = ql.token || '';
@@ -445,6 +508,7 @@ function collect(){
     baseUrl: $('llmBaseUrl').value.trim(),
     apiKey: $('llmApiKey').value.trim(),
     model: $('llmModel').value.trim(),
+    protocol: llmProtocol,
     temperature: temp === '' ? null : parseFloat(temp)
   });
   base.qinglong = Object.assign({}, base.qinglong, {
@@ -625,42 +689,119 @@ async function copySnippet(){
 
 // ── 自绘下拉 ────────────────────────────────────────────────────────
 // 原生 <select> 的皮肤由系统决定，在深色卡片里会露出一块浅色控件；
-// 这里保留隐藏的 #mcpClient 作取值源，交互全走 .picker。
+// 这里统一抽一套自绘菜单，MCP 客户端 / 协议 / 服务商 / temperature / 模型共用。
 const PICKER_MENU_H = 246; // 菜单最大高度 240 + 6px 间距，用于判断向上弹
+const PICKERS = [];
 
-function renderMcpMenu(){
-  const cur = $('mcpClient').value;
-  $('mcpClientMenu').innerHTML = MCP_CLIENTS.map(c =>
-    '<div class="picker-item' + (c.id === cur ? ' sel' : '') + '" data-id="' + c.id + '">' +
-      '<span>' + c.name + '</span>' +
-      (c.id === cur ? '<span class="picker-check">✓</span>' : '') +
-    '</div>'
-  ).join('');
+function escHtml(s){
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// makePicker: cfg = { trigger, menu, getItems, getSelected, onSelect,
+//                     onTrigger, search, searchPlaceholder, emptyText }
+// getItems 返回 [{ id, label, sub, group }]；点击项把整条数据交给 onSelect，
+// 不把值写进 HTML 属性，避免模型名/地址里的特殊字符破坏结构。
+function makePicker(cfg){
+  const picker = { open: false };
+  let items = [];
+
+  picker.close = function(){
+    if (!picker.open) return;
+    picker.open = false;
+    cfg.menu.classList.remove('open');
+    cfg.trigger.classList.remove('open');
+  };
+
+  picker.show = function(){
+    closeAllPickers(picker);
+    render();
+    cfg.menu.classList.add('open');
+    cfg.trigger.classList.add('open');
+    picker.open = true;
+    // 先显示再量高度，才能判断向下空间够不够
+    const r = cfg.trigger.getBoundingClientRect();
+    const below = window.innerHeight - r.bottom;
+    cfg.menu.classList.toggle('up', below < PICKER_MENU_H && r.top > below);
+    const sel = cfg.menu.querySelector('.picker-item.sel');
+    if (sel) cfg.menu.scrollTop = Math.max(0, sel.offsetTop - (cfg.menu.clientHeight - sel.offsetHeight) / 2);
+  };
+
+  picker.toggle = function(){
+    if (picker.open) picker.close();
+    else picker.show();
+  };
+
+  function render(){
+    items = cfg.getItems() || [];
+    const cur = cfg.getSelected ? cfg.getSelected() : null;
+    let html = cfg.search
+      ? '<input class="picker-search" type="text" autocomplete="off" spellcheck="false" placeholder="' +
+        escHtml(cfg.searchPlaceholder || '搜索…') + '">'
+      : '';
+    if (!items.length){
+      html += '<div class="picker-empty">' + escHtml(cfg.emptyText || '没有可选项') + '</div>';
+    } else {
+      let group = null;
+      for (let i = 0; i < items.length; i++){
+        const it = items[i];
+        if (it.group && it.group !== group){
+          group = it.group;
+          html += '<div class="picker-group">' + escHtml(group) + '</div>';
+        }
+        const sel = it.id === cur;
+        html += '<div class="picker-item' + (sel ? ' sel' : '') + '" data-idx="' + i + '">' +
+          '<div class="picker-text"><div>' + escHtml(it.label) + '</div>' +
+          (it.sub ? '<div class="picker-sub">' + escHtml(it.sub) + '</div>' : '') +
+          '</div>' + (sel ? '<span class="picker-check">✓</span>' : '') + '</div>';
+      }
+    }
+    cfg.menu.innerHTML = html;
+    const search = cfg.menu.querySelector('.picker-search');
+    if (search){
+      // 搜索只切换 display、不重建 DOM，否则输入焦点和光标会丢
+      search.addEventListener('input', () => {
+        const q = search.value.trim().toLowerCase();
+        cfg.menu.querySelectorAll('.picker-item').forEach(el => {
+          const it = items[+el.dataset.idx] || {};
+          const key = ((it.label || '') + ' ' + (it.sub || '') + ' ' + (it.id || '')).toLowerCase();
+          el.style.display = !q || key.indexOf(q) >= 0 ? '' : 'none';
+        });
+        // 过滤时隐藏分组标题，避免留下空分组
+        cfg.menu.querySelectorAll('.picker-group').forEach(el => { el.style.display = q ? 'none' : ''; });
+      });
+    }
+  }
+
+  cfg.trigger.addEventListener('click', (e) => {
+    e.stopPropagation();
+    // onTrigger 返回 false 表示自己接管（如「获取」按钮先拉列表再展开）
+    if (cfg.onTrigger && cfg.onTrigger(picker) === false) return;
+    picker.toggle();
+  });
+  cfg.menu.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const el = e.target.closest('.picker-item');
+    if (!el) return;
+    const it = items[+el.dataset.idx];
+    if (!it) return;
+    picker.close();
+    if (cfg.onSelect) cfg.onSelect(it);
+  });
+  PICKERS.push(picker);
+  return picker;
+}
+
+function closeAllPickers(except){
+  PICKERS.forEach(p => { if (p !== except) p.close(); });
+}
+
+// MCP 客户端仍保留隐藏的 #mcpClient 作取值源，界面交互走自绘菜单
 function syncMcpPicker(){
   const cur = $('mcpClient').value;
   const c = MCP_CLIENTS.find(x => x.id === cur) || MCP_CLIENTS[0];
   $('mcpClientLabel').textContent = c.name;
-  renderMcpMenu();
-}
-
-// 下方空间不足且上方更宽裕时向上弹，避免菜单被视口底部裁掉
-function openMcpPicker(open){
-  const menu = $('mcpClientMenu');
-  const trigger = $('mcpClientTrigger');
-  if (open) {
-    const r = trigger.getBoundingClientRect();
-    const below = window.innerHeight - r.bottom;
-    menu.classList.toggle('up', below < PICKER_MENU_H && r.top > below);
-  }
-  menu.classList.toggle('open', open);
-  trigger.classList.toggle('open', open);
-  if (open) {
-    // 19 项超出 240px 高度，展开时把选中项滚到可视区中间
-    const sel = menu.querySelector('.picker-item.sel');
-    if (sel) menu.scrollTop = Math.max(0, sel.offsetTop - (menu.clientHeight - sel.offsetHeight) / 2);
-  }
 }
 
 function initMcpClients(){
@@ -671,6 +812,219 @@ function initMcpClients(){
   if (!MCP_CLIENTS.some(c => c.id === sel.value)) sel.value = MCP_CLIENTS[0].id;
   syncMcpPicker();
 }
+
+makePicker({
+  trigger: $('mcpClientTrigger'),
+  menu: $('mcpClientMenu'),
+  getItems: () => MCP_CLIENTS.map(c => ({ id: c.id, label: c.name })),
+  getSelected: () => $('mcpClient').value,
+  onSelect: it => {
+    $('mcpClient').value = it.id;
+    syncMcpPicker();
+    renderMcpSnippet();
+  }
+});
+
+// ── 模型服务商 / 协议 / temperature 档位 ────────────────────────────
+// 与 App 端 lib/agent/agent_llm_options.dart 同源；新增服务商需两处同步。
+const LLM_PROTOCOLS = [
+  { id:'openai_chat', label:'OpenAI Chat', sub:'兼容面最广，绝大多数服务商选这个' },
+  { id:'openai_responses', label:'OpenAI Responses', sub:'OpenAI 官方新接口 /v1/responses' },
+  { id:'anthropic', label:'Anthropic Messages', sub:'Claude 官方与 Anthropic 兼容端点' }
+];
+
+function protocolLabel(id){
+  if (id === 'anthropic') return 'Anthropic';
+  if (id === 'openai_responses') return 'OpenAI Responses';
+  return 'OpenAI 兼容';
+}
+
+const LLM_BASE_PRESETS = [
+  // 国内
+  { name:'DeepSeek', url:'https://api.deepseek.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'通义千问（阿里云百炼）', url:'https://dashscope.aliyuncs.com/compatible-mode/v1', group:'国内', protocol:'openai_chat' },
+  { name:'智谱 GLM', url:'https://open.bigmodel.cn/api/paas/v4', group:'国内', protocol:'openai_chat' },
+  { name:'Kimi（月之暗面）', url:'https://api.moonshot.cn/v1', group:'国内', protocol:'openai_chat' },
+  { name:'豆包（火山方舟）', url:'https://ark.cn-beijing.volces.com/api/v3', group:'国内', protocol:'openai_chat' },
+  { name:'硅基流动', url:'https://api.siliconflow.cn/v1', group:'国内', protocol:'openai_chat' },
+  { name:'阶跃星辰', url:'https://api.stepfun.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'MiniMax', url:'https://api.minimaxi.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'腾讯混元', url:'https://api.hunyuan.cloud.tencent.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'百度千帆', url:'https://qianfan.baidubce.com/v2', group:'国内', protocol:'openai_chat' },
+  { name:'讯飞星火', url:'https://spark-api-open.xf-yun.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'零一万物', url:'https://api.lingyiwanwu.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'商汤日日新', url:'https://api.sensenova.cn/compatible-mode/v1', group:'国内', protocol:'openai_chat' },
+  { name:'百川智能', url:'https://api.baichuan-ai.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'小米 MiMo', url:'https://api.xiaomimimo.com/v1', group:'国内', protocol:'openai_chat' },
+  { name:'小米 MiMo（Anthropic）', url:'https://api.xiaomimimo.com/anthropic', group:'国内', protocol:'anthropic' },
+  // 国际
+  { name:'OpenAI', url:'https://api.openai.com/v1', group:'国际', protocol:'openai_chat' },
+  { name:'OpenAI（Responses）', url:'https://api.openai.com/v1', group:'国际', protocol:'openai_responses' },
+  { name:'Anthropic Claude', url:'https://api.anthropic.com', group:'国际', protocol:'anthropic' },
+  { name:'Google Gemini', url:'https://generativelanguage.googleapis.com/v1beta/openai', group:'国际', protocol:'openai_chat' },
+  { name:'xAI Grok', url:'https://api.x.ai/v1', group:'国际', protocol:'openai_chat' },
+  { name:'OpenRouter', url:'https://openrouter.ai/api/v1', group:'国际', protocol:'openai_chat' },
+  { name:'Mistral', url:'https://api.mistral.ai/v1', group:'国际', protocol:'openai_chat' },
+  { name:'Groq', url:'https://api.groq.com/openai/v1', group:'国际', protocol:'openai_chat' },
+  // 本地 / 自建
+  { name:'Ollama（本机）', url:'http://127.0.0.1:11434/v1', group:'本地/自建', protocol:'openai_chat' },
+  { name:'LM Studio（本机）', url:'http://127.0.0.1:1234/v1', group:'本地/自建', protocol:'openai_chat' },
+  { name:'one-api / new-api（改地址）', url:'http://192.168.1.100:3000/v1', group:'本地/自建', protocol:'openai_chat' }
+];
+
+// temperature 常用档位：只描述回答随机性，避免被误解成模型思考模式
+const LLM_TEMP_PRESETS = [
+  { value:'', label:'留空（不传）', sub:'不确定就选它，不会向模型发送该参数' },
+  { value:'0', label:'0', sub:'回答最固定，同一问题结果基本一致' },
+  { value:'0.2', label:'0.2（推荐）', sub:'稳定，日常管理青龙够用' },
+  { value:'0.5', label:'0.5', sub:'更灵活，复杂指令偶尔会跑偏' },
+  { value:'0.7', label:'0.7', sub:'变化明显，执行指令容易不稳定' },
+  { value:'1.0', label:'1.0', sub:'每次差异大，不建议用于自动化' }
+];
+
+let llmProtocol = 'openai_chat';
+let modelOptions = [];
+let modelFetchKey = '';
+
+function normalizeProtocol(raw){
+  const p = String(raw || '').trim().toLowerCase();
+  if (p === 'anthropic' || p === 'anthropic_messages' || p === 'claude') return 'anthropic';
+  if (p === 'openai_responses' || p === 'openai_response' || p === 'responses') return 'openai_responses';
+  return 'openai_chat';
+}
+
+function syncProtocolLabel(){
+  const p = LLM_PROTOCOLS.find(x => x.id === llmProtocol) || LLM_PROTOCOLS[0];
+  $('llmProtocolLabel').textContent = p.label;
+}
+
+// Base URL 快捷选择：回填地址并按名单联动协议（地址仍可手动修改）
+makePicker({
+  trigger: $('llmBaseTrigger'),
+  menu: $('llmBaseMenu'),
+  getItems: () => LLM_BASE_PRESETS.map((p, i) => ({
+    id: String(i), label: p.name, group: p.group,
+    sub: p.group + ' · ' + protocolLabel(p.protocol)
+  })),
+  // 地址允许手改，不做精确匹配高亮，避免「选了 A 却显示 B 选中」
+  getSelected: () => null,
+  onSelect: it => {
+    const p = LLM_BASE_PRESETS[+it.id];
+    if (!p) return;
+    $('llmBaseUrl').value = p.url;
+    llmProtocol = p.protocol;
+    syncProtocolLabel();
+    toast('已填入 ' + p.name + ' · ' + protocolLabel(p.protocol));
+  }
+});
+
+makePicker({
+  trigger: $('llmProtocolTrigger'),
+  menu: $('llmProtocolMenu'),
+  getItems: () => LLM_PROTOCOLS.map(p => ({ id: p.id, label: p.label, sub: p.sub })),
+  getSelected: () => llmProtocol,
+  onSelect: it => { llmProtocol = it.id; syncProtocolLabel(); }
+});
+
+makePicker({
+  trigger: $('llmTempTrigger'),
+  menu: $('llmTempMenu'),
+  getItems: () => LLM_TEMP_PRESETS.map((t, i) => ({ id: String(i), label: t.label, sub: t.sub })),
+  getSelected: () => {
+    const cur = $('llmTemperature').value.trim();
+    const idx = LLM_TEMP_PRESETS.findIndex(t => t.value === cur);
+    return idx >= 0 ? String(idx) : null;
+  },
+  onSelect: it => {
+    const t = LLM_TEMP_PRESETS[+it.id];
+    if (t) $('llmTemperature').value = t.value;
+  }
+});
+
+// 单引号安全包裹：Base URL 里出现单引号也不至于把命令拆坏
+function shq(s){
+  return "'" + String(s == null ? '' : s).replace(/'/g, "'\\''") + "'";
+}
+
+// 按当前输入拉取模型列表：服务器模式走后端代理（浏览器直连会被 CORS 拦），
+// KSU 模式页面拿不到 /api/*，用 ksu.exec 调二进制的 -list-models 子命令。
+async function fetchModelOptions(baseUrl, apiKey, protocol){
+  if (!KSU_MODE){
+    const res = await apiFetch('/api/llm/models', {
+      method: 'POST',
+      body: JSON.stringify({ baseUrl: baseUrl, apiKey: apiKey, protocol: protocol })
+    });
+    return Array.isArray(res && res.models) ? res.models : [];
+  }
+  const cmd = "BIN=$(readlink /proc/$(pidof agentcore | cut -d' ' -f1)/exe 2>/dev/null); " +
+    '[ -x "$BIN" ] || BIN=/data/adb/modules/ksu_agent_core/bin/agentcore; ' +
+    "echo '" + b64(apiKey) + "' | base64 -d | \"$BIN\" -list-models -base-url " +
+    shq(baseUrl) + ' -protocol ' + shq(protocol);
+  const r = await exec(cmd);
+  const text = String(r.stdout || '').trim();
+  let data = null;
+  if (text){
+    try { data = JSON.parse(text.split('\n').filter(Boolean).pop()); } catch(e){ data = null; }
+  }
+  if (!data){
+    throw new Error(String(r.stderr || '').trim() || '调用 agentcore 失败，请确认模块已启动');
+  }
+  if (data.ok !== true) throw new Error(data.error || '获取失败');
+  return Array.isArray(data.models) ? data.models : [];
+}
+
+async function fetchModels(picker){
+  const btn = $('llmModelTrigger');
+  if (btn.disabled) return;
+  const baseUrl = $('llmBaseUrl').value.trim();
+  const apiKey = $('llmApiKey').value.trim();
+  const protocol = llmProtocol;
+  if (!baseUrl){
+    toast('先填 Base URL，或点「服务商」选一个', false);
+    try { $('llmBaseUrl').focus(); } catch(e){}
+    return;
+  }
+  const sig = baseUrl + '|' + apiKey + '|' + protocol;
+  // 同一组参数已经拉过就直接展开，避免每次点开都打一次接口
+  if (modelOptions.length && sig === modelFetchKey){ picker.show(); return; }
+  const label = $('llmModelFetchText');
+  const old = label.textContent;
+  btn.disabled = true;
+  label.textContent = '获取中';
+  try {
+    const models = await fetchModelOptions(baseUrl, apiKey, protocol);
+    modelOptions = models;
+    modelFetchKey = sig;
+    if (!models.length){
+      toast('接口没有返回模型，检查协议或 Key', false);
+      out('模型接口返回空列表：' + baseUrl);
+      return;
+    }
+    toast('已获取 ' + models.length + ' 个模型');
+    picker.show();
+  } catch(e){
+    toast('获取失败：' + e.message, false);
+    out('获取模型失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+    label.textContent = old;
+  }
+}
+
+makePicker({
+  trigger: $('llmModelTrigger'),
+  menu: $('llmModelMenu'),
+  search: true,
+  searchPlaceholder: '搜索模型…',
+  emptyText: '点「获取」从服务商拉取模型列表',
+  getItems: () => modelOptions.map(m => ({ id: m.id, label: m.id, sub: m.owner || '' })),
+  getSelected: () => $('llmModel').value.trim(),
+  onSelect: it => {
+    $('llmModel').value = it.id;
+    toast('已选择 ' + it.id);
+  },
+  onTrigger: (picker) => { fetchModels(picker); return false; }
+});
 
 async function load(){
   if (KSU_MODE) await detectLanIp();
@@ -717,8 +1071,23 @@ async function save(){
     RAW_CONFIG = JSON.parse(json);
     out('已保存，服务正在重启…');
     toast('已保存，服务重启中…');
-    // 服务器模式由 systemd 拉起，KSU 由 watchdog 拉起，两者都要等一会儿再探活
-    setTimeout(() => refresh(true), KSU_MODE ? 1500 : 2500);
+    // 保存后轮询到服务真的在跑再报结果：只刷一次容易看到「未运行」，
+    // 用户会误以为按钮没生效（KSU 走 action.sh 最多等 10 秒，服务器由 systemd 拉起）。
+    let on = false;
+    const tries = KSU_MODE ? 10 : 6;
+    for (let i = 0; i < tries; i++){
+      await new Promise(r => setTimeout(r, KSU_MODE ? 1200 : 800));
+      const st = await api.status().catch(() => null);
+      if (st && st.on) { on = true; break; }
+    }
+    await refresh(true);
+    if (on) {
+      out('已保存，服务已重启');
+      toast('已保存，服务已重启');
+    } else {
+      out('已保存，但服务没有起来（详见「日志」）。也可以到 KernelSU 管理器里执行本模块 Action。');
+      toast('已保存，但服务未启动', false);
+    }
   } catch(e){
     if (e.unauthorized) showLogin();
     out('保存失败：' + e.message);
@@ -755,23 +1124,10 @@ $('listen').addEventListener('input', syncMcpEndpoint);
 $('mcpPath').addEventListener('input', syncMcpEndpoint);
 $('mcpCopy').addEventListener('click', copyEndpoint);
 $('mcpClient').addEventListener('change', () => { syncMcpPicker(); renderMcpSnippet(); });
-$('mcpClientTrigger').addEventListener('click', (e) => {
-  e.stopPropagation();
-  openMcpPicker(!$('mcpClientMenu').classList.contains('open'));
-});
-$('mcpClientMenu').addEventListener('click', (e) => {
-  const item = e.target.closest('.picker-item');
-  if (!item) return;
-  e.stopPropagation();
-  $('mcpClient').value = item.dataset.id;
-  syncMcpPicker();
-  renderMcpSnippet();
-  openMcpPicker(false);
-});
-// 点空白处 / 切后台 / 转屏时收起，避免菜单挂在页面上
-document.addEventListener('click', () => openMcpPicker(false));
-window.addEventListener('resize', () => openMcpPicker(false));
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') openMcpPicker(false); });
+// 点空白处 / 切后台 / 转屏时收起所有自绘菜单，避免挂在页面上
+document.addEventListener('click', () => closeAllPickers());
+window.addEventListener('resize', () => closeAllPickers());
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllPickers(); });
 $('mcpCopyClient').addEventListener('click', copySnippet);
 $('authToken').addEventListener('input', renderMcpSnippet);
 $('mcpToken').addEventListener('input', renderMcpSnippet);

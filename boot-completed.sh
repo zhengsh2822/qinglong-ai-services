@@ -6,4 +6,4 @@ if pidof agentcore >/dev/null 2>&1; then
   exit 0
 fi
 
-/system/bin/sh "$MODDIR/service.sh"
+/system/bin/sh "$MODDIR/service.sh" "boot-completed"

@@ -56,6 +56,7 @@ func (s *webUIServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", s.auth(s.handleStatus))
 	mux.HandleFunc("/api/config", s.auth(s.handleConfig))
+	mux.HandleFunc("/api/llm/models", s.auth(s.handleLLMModels))
 	mux.HandleFunc("/api/logs", s.auth(s.handleLogs))
 	mux.HandleFunc("/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/api/restart", s.auth(s.handleRestart))
@@ -201,6 +202,51 @@ func headerFirst(r *http.Request, key string) string {
 
 func defaultPort(scheme, port string) bool {
 	return (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+}
+
+// ── 模型列表 ────────────────────────────────────────────────────────
+
+// handleLLMModels 代理模型列表请求：浏览器直连各家 API 会被 CORS 拦，
+// 服务器模式统一由进程代取；KSU 模式页面改走二进制自带的 -list-models。
+func (s *webUIServer) handleLLMModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "only POST"})
+		return
+	}
+	var req struct {
+		BaseURL  string `json:"baseUrl"`
+		APIKey   string `json:"apiKey"`
+		Protocol string `json:"protocol"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取请求体失败"})
+		return
+	}
+	if strings.TrimSpace(string(body)) != "" {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是合法 JSON 对象"})
+			return
+		}
+	}
+	// 空字段回落到已保存配置：只想换个模型时不必每次重敲 Key。
+	if s.cfg != nil {
+		if strings.TrimSpace(req.BaseURL) == "" {
+			req.BaseURL = s.cfg.LLM.BaseURL
+		}
+		if strings.TrimSpace(req.APIKey) == "" {
+			req.APIKey = s.cfg.LLM.APIKey
+		}
+		if strings.TrimSpace(req.Protocol) == "" {
+			req.Protocol = s.cfg.LLM.Protocol
+		}
+	}
+	models, err := fetchLLMModels(req.BaseURL, req.APIKey, req.Protocol)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "获取模型失败：" + err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models": models})
 }
 
 // ── 配置读写 ────────────────────────────────────────────────────────

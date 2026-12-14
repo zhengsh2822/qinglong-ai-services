@@ -27,7 +27,16 @@ func main() {
 	auditPath := flag.String("audit", filepath.Join(dataDir, "audit.jsonl"), "审计日志路径")
 	logPath := flag.String("log", "", "运行日志路径（缺省用审计文件同目录的 stdout.log）")
 	webRoot := flag.String("webroot", defaultWebRoot(), "WebUI 静态目录（缺省用内嵌副本）")
+	// 一次性模型列表查询：KSU WebUI 里页面拿不到 /api/*，由 ksu.exec 调这个子命令代取。
+	// API Key 走 stdin，避免出现在 ps 的命令行里。
+	listModels := flag.Bool("list-models", false, "拉取模型列表（JSON 输出）后退出")
+	modelBase := flag.String("base-url", "", "配合 -list-models：模型服务 Base URL")
+	modelProtocol := flag.String("protocol", "", "配合 -list-models：openai_chat / openai_responses / anthropic")
 	flag.Parse()
+
+	if *listModels {
+		os.Exit(runListModels(*modelBase, *modelProtocol))
+	}
 
 	effectiveLog := strings.TrimSpace(*logPath)
 	if effectiveLog == "" {

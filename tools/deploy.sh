@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # 热更新：推新二进制/脚本/WebUI 到手机并重启服务，不重装模块、不重启手机。
 # 用法：bash tools/deploy.sh
+#
+# ⚠️ 只在开发期临时用：本脚本直接覆盖 /data/adb/modules/<id> 下的文件，
+# KernelSU 会在下次开机时按「安装时登记的模块内容」把目录回滚回去
+# （2026-12-14 实测：重启后 service.sh 变回旧版本、新增的 post-fs-data.sh 直接消失）。
+# 所以凡是需要跨重启保留的改动，必须走 build.sh 打包 + ksud module install，
+# 否则重启后改动全部丢失、服务可能起不来。
 set -e
 
 # Windows Git Bash 会把 /data/local/tmp 当本地路径转换，必须禁用

@@ -143,3 +143,43 @@ func TestPublicBaseHeuristics(t *testing.T) {
 		t.Fatalf("publicUrl 未生效：%s", got)
 	}
 }
+
+// /api/llm/models：页面只传 baseUrl 时，apiKey / protocol 回落到已保存配置。
+func TestHandleLLMModelsFallbackToSavedConfig(t *testing.T) {
+	var gotKey string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("x-api-key")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-a"}],"has_more":false}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &Config{LLM: LLMConfig{
+		BaseURL: upstream.URL, APIKey: "sk-saved", Protocol: "anthropic",
+	}}
+	srv := newWebUIServer(cfg, "", "", "", "", "test")
+	h := srv.handler()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/llm/models",
+		strings.NewReader(`{"baseUrl":"`+upstream.URL+`"}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("应 200，got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotKey != "sk-saved" {
+		t.Fatalf("apiKey 未回落到配置，got %q", gotKey)
+	}
+	if !strings.Contains(rec.Body.String(), `"claude-a"`) {
+		t.Fatalf("响应缺模型：%s", rec.Body.String())
+	}
+
+	// 非 POST 直接拒绝，避免把密钥塞进 URL 查询串
+	req = httptest.NewRequest(http.MethodGet, "/api/llm/models", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET 应 405，got %d", rec.Code)
+	}
+}
