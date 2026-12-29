@@ -244,3 +244,8 @@
 - `gofmt`/`go vet`/`go test ./...` 全绿（含新增 `TestWebUIQingLongTest`）；CDP 注入 mock `ksu.exec` 跑正式 `webroot/index.html` 共 20+ 项断言全 PASS（含权限映射/自定义添加/collect 保留掩码与未知字段/跨页不丢值/系统深浅切换/测试连接/审计表格/保存调 action.sh），0 未捕获异常，JS 引用 86 个静态 ID 全部存在。
 - `./build.sh` 产出 `ksu_agent_core_v0.2.1.zip`（已复制桌面）与 `dist/agentcore-linux-*`。
 - 真机 `ee054345`：`ksud module install` + 同步 `modules_update` 到运行目录 + `action.sh` 成功；`/health` 为 `version=0.2.1`（PID 13819），模块 `webroot/index.html` 与本地 SHA256 一致（`5090d4c0...`），`config.json` 0600 未改动，QQ 自动重连正常。未 git push。
+
+### git push 记录（04:06 用户要求推送本地代码）
+- 推送前 CI 门禁（`go mod verify` / `gofmt -l` / `go vet` / `go test`）全绿；设置仓库级 `user.name=zhengsh2822`、`user.email=zhengsh2822@users.noreply.github.com` 并执行 `gh auth setup-git`。
+- 提交 `d28ae67 feat(0.2.1): OpenAPI 应用绑定收口、写确认防篡改闭环与多页 WebUI 重构`（25 文件），推送 `0ae01e0..d28ae67 main -> main` 成功，远端 main 已更新。
+- GitHub Actions CI run `52603402796` 已完成，`conclusion=success`（25s）。未打 tag、未触发 Release。注：`gh run list --commit <short_sha>` 有索引延迟可能查不到，直接 `gh run list --limit 5` 可立即看到。
