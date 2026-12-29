@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 // LLMConfig 对应 App 里的「AI 设置 → 模型」，任意 OpenAI 兼容端点。
@@ -17,13 +19,105 @@ type LLMConfig struct {
 	Protocol string `json:"protocol,omitempty"`
 }
 
-// QingLongConfig 青龙面板 OpenAPI。token 可用应用 token，
-// 也可只填 clientId/clientSecret 由进程自动换取。
+// QingLongConfig 青龙面板 OpenAPI 应用绑定。
+//
+// 业务工具统一走 /open/* + OpenAPI 应用 token（clientId/clientSecret 换取），
+// 绝不使用管理员密码会话或静态 token 执行写操作。
+// token 字段仅为旧配置兼容保留：只允许在未绑定应用凭据时作为「只读查询」的兼容 token，
+// 任何写工具都不会使用它。
 type QingLongConfig struct {
 	BaseURL      string `json:"baseUrl"`
 	Token        string `json:"token"`
 	ClientID     string `json:"clientId"`
 	ClientSecret string `json:"clientSecret"`
+
+	// PanelBaseURL 可选：面板根地址别名（规范化去尾部 /），为空时回落 baseUrl。
+	PanelBaseURL string `json:"panelBaseUrl,omitempty"`
+	// AllowedScopes 本地允许 scopes 上限（可选，空 = 走应用自身 scopes）。
+	// 元素形如 "envs"、"crons"、"envs:read"；只能收窄，不能放宽应用自身权限。
+	AllowedScopes []string `json:"allowedScopes,omitempty"`
+	// ConfirmTTLSeconds 写操作待确认有效期（秒），默认 300（5 分钟），范围 30~3600。
+	ConfirmTTLSeconds int `json:"confirmTTLSeconds,omitempty"`
+	// AutoApproveChannels 免确认渠道（默认空 = 所有渠道都要确认，最严）。
+	AutoApproveChannels []string `json:"autoApproveChannels,omitempty"`
+	// AutoApproveTools 免确认工具白名单（例如仅放行 run_task）；envs/configs/system 写仍强制确认。
+	AutoApproveTools []string `json:"autoApproveTools,omitempty"`
+	// AllowHighRiskAutoApprove 二次强制开关：即便开了免确认，也允许 envs/configs/system 写免确认。
+	// 默认 false，风险极高，文档有明确警告。
+	AllowHighRiskAutoApprove bool `json:"allowHighRiskAutoApprove,omitempty"`
+}
+
+// EffectiveBaseURL 面板根地址（规范化去掉尾部 /）。
+func (q QingLongConfig) EffectiveBaseURL() string {
+	u := strings.TrimSpace(q.PanelBaseURL)
+	if u == "" {
+		u = strings.TrimSpace(q.BaseURL)
+	}
+	u = strings.TrimRight(u, "/")
+	if u == "" {
+		return "http://127.0.0.1:5700"
+	}
+	return u
+}
+
+func (q QingLongConfig) HasAppCredential() bool {
+	return strings.TrimSpace(q.ClientID) != "" && strings.TrimSpace(q.ClientSecret) != ""
+}
+
+func (q QingLongConfig) ConfirmTTL() time.Duration {
+	sec := q.ConfirmTTLSeconds
+	if sec <= 0 {
+		sec = 300
+	}
+	if sec < 30 {
+		sec = 30
+	}
+	if sec > 3600 {
+		sec = 3600
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// AutoApproveAllowed 判定某渠道某工具是否允许免确认（默认全拒绝）。
+func (q QingLongConfig) AutoApproveAllowed(channel, tool, cleanPath, method string) bool {
+	if method != httpMethodGet {
+		if !containsStr(q.AutoApproveTools, tool) && !containsStr(q.AutoApproveChannels, channel) {
+			return false
+		}
+		// 高危资源 envs/configs/system 写操作默认仍需确认，除非二次明确强制放开
+		root := cleanPath
+		if i := strings.IndexByte(root, '/'); i >= 0 {
+			root = root[:i]
+		}
+		if (root == "envs" || root == "configs" || root == "system") && !q.AllowHighRiskAutoApprove {
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+func containsStr(list []string, want string) bool {
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), want) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskSecret(s string) string {
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 4 {
+		return "****"
+	}
+	return "****" + s[len(s)-4:]
+}
+
+func isMaskedSecret(s string) bool {
+	return s == "" || strings.HasPrefix(s, "****")
 }
 
 // QQBotConfig 对应 QQ 开放平台的机器人（WebSocket 模式，无需公网 IP）。
@@ -134,8 +228,22 @@ type Config struct {
 	MCP       MCPConfig      `json:"mcp"`
 	WebUI     WebUIConfig    `json:"webui,omitempty"`
 	MaxRounds int            `json:"maxRounds"`
+	// AuditRetentionDays 审计日志按天滚动保留天数，默认 10（建议 7~14）。
+	AuditRetentionDays int `json:"auditRetentionDays,omitempty"`
 	// DNS 可选：留空时自动使用公共 DNS + 默认网关（Android 没有 resolv.conf）
 	DNS string `json:"dns,omitempty"`
+}
+
+const httpMethodGet = "GET"
+
+func (c *Config) AuditRetention() int {
+	if c.AuditRetentionDays <= 0 {
+		return 10
+	}
+	if c.AuditRetentionDays > 90 {
+		return 90
+	}
+	return c.AuditRetentionDays
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -147,6 +255,13 @@ func loadConfig(path string) (*Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
+	applyConfigDefaults(&cfg)
+	// clientSecret 等凭据落盘文件权限必须为 0600
+	_ = os.Chmod(path, 0o600)
+	return &cfg, nil
+}
+
+func applyConfigDefaults(cfg *Config) {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:18790"
 	}
@@ -162,5 +277,61 @@ func loadConfig(path string) (*Config, error) {
 	if cfg.QingLong.BaseURL == "" {
 		cfg.QingLong.BaseURL = "http://127.0.0.1:5700"
 	}
-	return &cfg, nil
+	cfg.QingLong.BaseURL = cfg.QingLong.EffectiveBaseURL()
+	cfg.QingLong.PanelBaseURL = ""
+	if cfg.AuditRetentionDays <= 0 {
+		cfg.AuditRetentionDays = 10
+	}
+}
+
+func saveConfigAtomic(path string, raw map[string]any) error {
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(out, '\n'), 0o600)
+}
+
+// configMapForRead 返回脱敏后的配置副本：绝不回显明文 clientSecret。
+func configMapForRead(raw map[string]any) map[string]any {
+	cp := deepCopyMap(raw)
+	ql, ok := cp["qinglong"].(map[string]any)
+	if !ok {
+		ql = map[string]any{}
+		cp["qinglong"] = ql
+	}
+	sec, _ := ql["clientSecret"].(string)
+	ql["clientSecret"] = maskSecret(sec)
+	ql["clientSecretConfigured"] = sec != ""
+	return cp
+}
+
+// preserveSecretFields 把 patch 中未修改（空或掩码）的密钥字段还原为磁盘原值，
+// 防止 WebUI/管理接口保存掩码时把真实 clientSecret 覆盖掉。
+func preserveSecretFields(base, merged map[string]any) {
+	bql, _ := base["qinglong"].(map[string]any)
+	mql, _ := merged["qinglong"].(map[string]any)
+	if mql != nil {
+		delete(mql, "clientSecretConfigured")
+		if bql != nil {
+			oldSec, _ := bql["clientSecret"].(string)
+			newSec, _ := mql["clientSecret"].(string)
+			if isMaskedSecret(newSec) {
+				mql["clientSecret"] = oldSec
+			}
+			// panelBaseUrl 与 baseUrl 同步，保持两种配置写法都生效
+			if pb, ok := mql["panelBaseUrl"].(string); ok && strings.TrimSpace(pb) != "" {
+				mql["baseUrl"] = strings.TrimRight(strings.TrimSpace(pb), "/")
+				delete(mql, "panelBaseUrl")
+			}
+		}
+	}
+}
+
+func configDataDir(cfgPath, auditPath string) string {
+	d := filepath.Dir(auditPath)
+	if d != "" && d != "." {
+		return d
+	}
+	return filepath.Dir(cfgPath)
 }

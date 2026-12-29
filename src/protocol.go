@@ -20,11 +20,13 @@ type Event struct {
 	Text       string         `json:"text,omitempty"`
 	Candidates []Candidate    `json:"candidates,omitempty"`
 	Pending    *PendingAction `json:"pending,omitempty"`
+	Data       map[string]any `json:"data,omitempty"`
 }
 
 const (
 	eventMessage          = "message"
 	eventCandidates       = "candidates"
 	eventNeedConfirmation = "needConfirmation"
+	eventExecuted         = "executed"
 	eventError            = "error"
 )

@@ -156,3 +156,91 @@
 - 开机钩子三层（post-fs-data / service.sh / boot-completed）都要幂等，且每层都留日志，
   否则链路断在哪一步只能靠猜。
 - oom_score_adj 拉满 −1000 比依赖系统默认值更能保住守护进程。
+
+## 2026-12-30 权限收口 + OpenAPI 绑定 + 写确认闭环 + 协议兼容（v0.2.0 / versionCode 7）
+
+### 背景与任务
+- 用户本地项目文件误删，重新 `git clone https://github.com/zhengsh2822/qinglong-ai-services.git` 到 `F:/ceshi/qinglong-ai-services`（HEAD `0ae01e0`，v0.1.5）。
+- 依据桌面《青龙 AI 助手常驻远程服务.txt》对 KSU Agent Core 做权限收口、OpenAPI 绑定、写操作确认闭环与协议兼容修复；要求现有 App（Flutter `RemoteAgentBackend`）零改动兼容，只改 Core。
+- 参照 App 端真实源码：`F:/ceshi/qinglong_app_glass/lib/agent/agent_backend_remote.dart`、`agent_protocol.dart`（`confirm` 只读 `events.first`，空 `sessionId` 会采用响应顶层返回值）。
+
+### 主要改动文件
+- 配置：`src/config.go`（QingLongConfig 增加 `allowedScopes`、`confirmTTLSeconds`、`autoApproveChannels/Tools`、`allowHighRiskAutoApprove`、`panelBaseUrl`；`auditRetentionDays` 默认 10；`configMapForRead` 返回 `clientSecret` 掩码 `****尾4位` + `clientSecretConfigured`，`preserveSecretFields` 防掩码覆盖原 secret；配置落盘 0600）。
+- OpenAPI 客户端：`src/qinglong.go`（`doOpen` 硬限 `/open/*`；`exchangeToken` GET `/open/auth/token` 取 `data.token`；`appToken` single-flight 刷新，仅 401 且非「暂无权限」重刷并重试一次；401 含「暂无权限」判 ScopeDenied 不重登不重试；HTTP 2xx + 业务 `code`/`statusCode`==200 双重校验；`extractValidationMessages` 提取 Joi `validation` 具体报错；`networkErrSafe` 剥离含 client_secret 的 URL query；`mergeForUpdate` 按资源精确白名单补齐原字段；`encodeArrayBodyEndpoint` 支持青龙 2.25+ `POST envs`/`POST dependencies` 对象数组编码；ids 端点按路由元数据转数组 body）。
+- 预检与摘要：`src/openapi_policy.go`（13 个根资源白名单、黑名单 7 强制项 + 同类高危项含 `crons/import`/`system/command-stop`/`update/*` 等、cron 5/6 段校验、DELETE 明确 id、PUT envs 禁 status 引导用 `envs/enable|disable`、scopes 本地收窄检查）、`src/summary.go`（脱敏中文摘要 + `_patch` 原始变更字段标记 + 确认后只读回读核对模板 `verifyFrozenWrite`，不编造已生效）。
+- 状态机与主流程：`src/pending.go`（`pending.json` 0600 持久化、启动未处理项作废 void、5 分钟过期、原子 `processing` 防并发双击、终态幂等回放上次结果、短码 Code 支持）、`src/agent.go`（统一 `precheckToolCall`、`ConfirmInChannel` 供 HTTP/QQ/MCP 共用；写确认返回单个 `needConfirmation` 事件且补齐未执行 tool_calls 的 role=tool 闭合消息防 API 400；空 sessionId 生成 `session_<rand>` 非空返回；内部 key 按 `app:`/`qq:`/`mcp:` 隔离；channel 取 body.channel 或 `X-Agent-Channel` 默认 app）。
+- 多渠道与审计：`src/mcp.go`（写工具默认不执行返回确认提示，新增 MCP 专用 `confirm_action`/`list_pending` 工具，不进 LLM toolDefs 防模型自调绕过）、`src/qqbot.go`（支持「确认 <编号>」「取消 <编号>」与直接确认，删除本地 q.pending 重复状态，统一走 `ConfirmInChannel`）、`src/redact.go`（统一 `redactValue` `<redacted len=N>` + `redactText` + 占位符保护防二次覆盖）、`src/audit.go`（按天滚动 `audit-YYYY-MM-DD.jsonl` 0600、保留 10 天清理、`audit.jsonl` 软链或回退副本、`readAuditRecords`）。
+- HTTP 入口与页面：`src/main.go`（`/v1/agent/confirm` 只取 `action.id` 忽略回传参数、同步执行且 `events` 严格长度 1；新增 `GET /v1/agent/audit`、`GET /v1/agent/config`、`GET/PUT/POST /v1/agent/openapi/binding` 热绑定免重启；子命令 `-print-config-safe` 与 `-patch-openapi` stdin 传 secret）、`src/webui.go`（`/api/config` GET 脱敏、PUT 掩码保留原值）、`webroot/index.html` 与内嵌副本（青龙卡片升级 allowedScopes/确认 TTL，沿用现有 CSS 变量无新配色；KSU 读配置优先调二进制 `-print-config-safe`；审计读取优先当天滚动文件）。
+- 打包与文档：`module.prop` 升 0.2.0(7)、`default-config.json`、`README.md`、`src/skill.go`（修正 `crons/run` 等为 PUT）、`pack.py`/`build.sh`/`.gitignore` 排除 `.workbuddy`。
+
+### 构建与真机部署（沿用项目既有方案）
+- 门禁：`gofmt -l .` 为空、`go vet ./...`、`go test ./...` 全绿（9 项验收单测 + 渠道隔离/token single-flight/MCP/QQ/未绑定硬拒与热绑定/2.25 数组与 validation 测试）。
+- 构建：`bash build.sh`（注意不要在调用 build.sh 前 `export MSYS_NO_PATHCONV=1`，否则 Windows python 会把 `/f/...` 拼成 `F:\f\...`；只有 adb 命令需要单独 `export MSYS_NO_PATHCONV=1` 且本地路径写 `F:/...`）。
+- 产物：`F:/ceshi/apk_output/ksu_agent_core_v0.2.0.zip`（已复制到桌面同名文件）与 `dist/agentcore-linux-{amd64,arm64}`。
+- 真机（设备 `ee054345`，adb 为 root / ksu 上下文）：
+  1. `/data/adb/ksu/bin/ksud module install <zip>` 成功（进入 `modules_update`）；
+  2. 将 `modules_update/ksu_agent_core` 的 `bin/agentcore`/`webroot`/`module.prop` 同步到当前 `/data/adb/modules/ksu_agent_core`（不重启手机立即生效，重启后合并也不回滚）；
+  3. `sh action.sh` 拉起新进程，`/health` 返回 `version=0.2.0`，QQ 机器人自动重连正常。
+  - 原配置已含 `clientId/clientSecret` 且绑定应用有 `envs` 写权限，升级未改动用户 config.json 内容与权限（0600）。
+
+### 青龙 2.25.0 真机实测关键事实（重要经验）
+- `POST /open/envs` body 必须是**对象数组** `[{"name":...,"value":"..."}]`（传对象或 value 数组都会报 `"value" must be an array`）；Core 现已自动把模型传的对象编码成对象数组。
+- `PUT /open/envs` 只接受 `id/name/value/remarks`，**传 `status` 会报 `"status" is not allowed`**；启停必须走 `PUT envs/enable`、`PUT envs/disable`（数组 ids）。`mergeForUpdate` 只从原对象补 name/value/remarks（crons 补 name/command/schedule/isDisabled）。
+- Joi 失败返回 HTTP 400 + `{"statusCode":400,"message":"Validation failed","validation":{"body":{"message":"\"xxx\" is required"}}}`（无 `code` 字段，具体字段在 `validation.*.message`）。
+- 应用 token 是 36 位 UUID 串（非 JWT），无法离线解 JWT 看 scopes；探测写权限可用对不存在 id 发 PUT 看返回「not found」（有写权限）还是 401「暂无权限」（无写权限），零副作用。
+- 青龙 `GET /open/envs?searchValue=` 分词行为会把 `_CORE_` 分词匹配到 `core-extract`，核查残留时要按精确 `name` 过滤，不能只看 searchValue 非空。
+
+### 真机端到端实测结果（真实 LLM + 真实 2.25.0 面板，测试后已清理临时变量零残留）
+- 只读查询：无 needConfirmation，直接 message。
+- 改备注：确认前返回 `needConfirmation` 且 `pending{id,toolName,arguments,summary}` 齐全（summary 例：`修改环境变量「_CORE_VF_A」（ID 720）：备注：「init_a」 → 「123」`），面板确认前完全未变。
+- 取消后再批准：均 1 个 `message` 事件，变量未变。
+- 篡改（把 arguments 改成改另一个 id 的 value）：仍只执行冻结的备注修改并回读落库，另一变量完全未受影响。
+- 重复 confirm：返回 1 个 `message`「该操作已处理，请勿重复提交」不重复执行；过期返回 1 个 `message`「该确认已过期…」。
+- 审计：`/v1/agent/audit` 无 token 401、带 token 200；审计接口与磁盘文件全文均无测试 Cookie 值与 client_secret；`config.json`/`pending.json`/`audit-日期.jsonl` 权限实测 `600`；`clientSecret` 查询返回 `****尾4位`。
+
+## 2026-12-30 WebUI 多页布局 + 截图同款权限勾选 Demo（待用户审核，未迁入模块）
+
+### 需求与约束
+- 用户要求重构 WebUI 布局，不要全挤一个长页面；权限配置参考青龙客户端「编辑应用」授权 UI（青绿勾选胶囊 + 只读胶囊 + 自定义权限输入与「添加」按钮），不要全手填。
+- **明确要求先出网页 demo 审核，满意后再迁移到 KSU 模块**。本轮未改 `webroot/index.html` 与任何模块代码、未构建模块包、未动真机。
+
+### Demo 位置与设计（仓库外独立单文件）
+- 文件：`F:/ceshi/qinglong-ai-services-demo/index.html`（单文件零外部依赖，KSU WebView 兼容）。
+- 布局：响应式多页 SPA（hash/page 切换，切页不丢表单状态）。桌面 ≥901px 左侧固定导航 + 右侧内容；窄屏手机端青色品牌顶栏 + 横向滚动胶囊 Tab + 底部固定保存条（`viewport-fit=cover`、safe-area 变量保留）。共 6 页：概览、应用授权、模型设置、接入与 MCP、机器人与渠道、日志与审计（审计做成可筛选表格）。
+- ScopePicker 权限组件：完整权限（crons/envs/configs/scripts/logs/dependencies/subscriptions/system/dashboard/apps）+ 只读权限（对应 `:read`，勾选完整权限自动覆盖并禁用对应只读项防冲突）+ 自定义权限输入（校验 `^[A-Za-z0-9_:-]{1,64}$`、回车/按钮添加、chip 带 `×` 删除）。
+  - 与 Core 配置字段对应：顶部开关「启用本地 scopes 上限过滤」对应 `allowedScopes`：关闭时 `[]`（跟随应用自身 scopes，chips 置灰），开启时写入勾选数组；底部实时 JSON 预览。
+- 配色检查：默认深色沿用模块现有 `#0f1115`/`#171a21`/`#00cccc`；一键切换浅色模式（截图同款浅色青绿 `#00c8c8`、白卡、`#f3f5f7` 底）。支持 URL 参数预览：`?theme=light&limit=1&page=auth`。
+
+### 自查验证
+- Chrome 桌面无头有最小 500px 视口宽度限制，截手机图需用 CDP `Emulation.setDeviceMetricsOverride`（width 390, mobile true）才能得到真实手机渲染。
+- CDP 实测 390px 下 `innerWidth=390, scrollWidth=390` 零横向溢出；胶囊点击与自定义 `update` 添加交互后 `allowedScopes` 正确更新为 `["crons","envs","dashboard","configs","update"]`。
+- 修过按钮优先级坑：`html[data-theme="dark"] .btn` 会覆盖 `.btn.ghost`/`.btn.soft`，已写成 `html[data-theme="dark"] .btn.ghost` 等同级规则，保证「添加」为浅青胶囊。
+
+### 下一步（等用户审核反馈）
+- 用户确认 demo 后：将多页布局 + ScopePicker 迁移到 `webroot/index.html`（保持 KSU `ksu.exec` 与服务器 `/api/*` 两套 backend 兼容、同步 `src/internal/webui/index.html`），绑定真实 `allowedScopes` / `confirmTTLSeconds` 等字段，`go test ./...` 后 `./build.sh` 升版本打包并安装真机。
+
+### Demo 第二轮反馈修改（03:39 同会话追加）
+- 用户确认：1) 配色**跟随系统颜色**（去掉手动切换按钮），且**去掉啰嗦说明只保留功能文案**；2) 权限胶囊**只限制 Core 本地范围**（写入 `allowedScopes`，不改面板应用自身 scopes）。
+- 已更新 `F:/ceshi/qinglong-ai-services-demo/index.html`：去掉手动主题切换按钮、所有 `desc` 长段与宣传 tag、`演示` 字样；改用 `@media (prefers-color-scheme: dark)` + `<meta name="color-scheme" content="dark light">`，JS 监听 `matchMedia` 更新 `theme-color` meta；权限区精简为「完整权限 / 只读权限 / 自定义权限」+ 一句提示「仅收窄 Core 本地权限，不修改面板应用权限。」，`allowedScopes` JSON 收进 `<details>` 折叠。
+- CDP `Emulation.setEmulatedMedia` 模拟系统 light/dark 验证背景色自动切换为 `rgb(243,245,247)` / `rgb(15,17,21)`，390px 与 1280px 下 `scrollWidth===innerWidth` 零溢出。仍在等用户审核通过后再迁入模块。
+
+## 2026-12-30 WebUI 多页布局正式迁移与 v0.2.1 发布到真机
+
+### 迁移落地（用户审核通过 demo 后）
+- 正式迁移到 `webroot/index.html` 并同步 `src/internal/webui/index.html`（构建时也会由 build.sh 同步）。
+- 布局：静态 6 个 `<section class="page-sec">` 显隐切换（不销毁 DOM，原有事件绑定与输入值切页天然不丢）。桌面 ≥901px 左侧导航；窄屏顶部青绿品牌栏 + 横滑胶囊 Tab + 底部固定保存条（还原 / 保存并重启 + dirty「有未保存更改」提示）。6 页：概览、应用授权、模型设置、MCP 接入、QQ 机器人、日志审计。
+- 配色：**跟随系统**（`prefers-color-scheme` + `meta color-scheme="dark light"`，JS 只同步 `meta theme-color`），去掉手动切换按钮与长段说明；全部组件用 CSS 变量，脚本/内联无旧色值残留。
+- ScopePicker：直接读写 `qinglong.allowedScopes`（完整权限 / 只读权限 `:read` 与完整自动互斥禁用 / 自定义 key 添加与 `×` 删除；开关关闭写 `[]` 跟随应用），支持 `qlAutoRunTask`（映射 `autoApproveTools` 含 `run_task`）、`skillEnabled`（`skill.enabled`）、`qlAppName`（本地备注 `qinglong.appName`）。
+- 测试连接：后端新增 `POST /api/qinglong/test`（`webui.go`，`s.auth` 鉴权，掩码/空 secret 回落磁盘原值，复用 `exchangeToken`，不回显 token/secret）；KSU 模式页面用 shell `curl` 面板 `/open/auth/token` 并 sed 脱敏返回。
+- 审计页：JSONL 解析成表格（时间/渠道/工具路径/decision 中文标签）+ 关键词筛选 + 显示原文切换。
+- 保留原有：`makePicker`（5 处自绘下拉）、19 种 `MCP_CLIENTS` 片段、模型列表拉取（`-list-models`）、登录令牌卡 `localStorage qas.token`、`RAW_CONFIG` 未知字段保留、保存后轮询探活与 `action.sh` 重启。
+
+### 踩坑与自查（重要经验）
+- CSS `input[type=text]` **不会匹配省略 `type` 属性的 `<input>`**（属性选择器不匹配缺省属性），曾导致输入框退回默认灰色窄框；统一改成 `input:not([type=checkbox]), select` 修复，并用 `getBoundingClientRect` 断言 ratio=1。
+- Chrome 桌面无头最小视口宽 500px；手机验证必须 CDP `Emulation.setDeviceMetricsOverride`（width 390, mobile true）+ `Emulation.setEmulatedMedia`（`prefers-color-scheme`）。
+- toast 改为顶部弹出，避免短暂遮挡底部内容。
+
+### 验证与部署（v0.2.1 / versionCode 8）
+- `gofmt`/`go vet`/`go test ./...` 全绿（含新增 `TestWebUIQingLongTest`）；CDP 注入 mock `ksu.exec` 跑正式 `webroot/index.html` 共 20+ 项断言全 PASS（含权限映射/自定义添加/collect 保留掩码与未知字段/跨页不丢值/系统深浅切换/测试连接/审计表格/保存调 action.sh），0 未捕获异常，JS 引用 86 个静态 ID 全部存在。
+- `./build.sh` 产出 `ksu_agent_core_v0.2.1.zip`（已复制桌面）与 `dist/agentcore-linux-*`。
+- 真机 `ee054345`：`ksud module install` + 同步 `modules_update` 到运行目录 + `action.sh` 成功；`/health` 为 `version=0.2.1`（PID 13819），模块 `webroot/index.html` 与本地 SHA256 一致（`5090d4c0...`），`config.json` 0600 未改动，QQ 自动重连正常。未 git push。

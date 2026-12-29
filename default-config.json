@@ -10,8 +10,14 @@
     "baseUrl": "http://127.0.0.1:5700",
     "token": "",
     "clientId": "",
-    "clientSecret": ""
+    "clientSecret": "",
+    "allowedScopes": [],
+    "confirmTTLSeconds": 300,
+    "autoApproveChannels": [],
+    "autoApproveTools": [],
+    "allowHighRiskAutoApprove": false
   },
+  "auditRetentionDays": 10,
   "qqbot": {
     "enabled": false,
     "appId": "",

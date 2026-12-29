@@ -36,8 +36,7 @@ type QQBot struct {
 	exp   time.Time
 	seq   int64
 
-	pending sync.Map // sessionID -> actionID
-	atRe    *regexp.Regexp
+	atRe *regexp.Regexp
 }
 
 func newQQBot(cfg QQBotConfig, agent *Agent) *QQBot {
@@ -256,40 +255,55 @@ func (q *QQBot) gateway(token string) (string, error) {
 	return out.URL, nil
 }
 
+// qqConfirmRe 支持：确认 / 取消（最近一笔）与 确认 <编号> / 取消 <编号>（精确指定）
+var qqConfirmRe = regexp.MustCompile(`^(确认|取消)(?:\s+([A-Za-z0-9_#-]+))?$`)
+
 func (q *QQBot) handle(ctx context.Context, token, msgID, content, kind, target string) {
 	text := strings.TrimSpace(q.atRe.ReplaceAllString(content, ""))
 	if text == "" {
 		return
 	}
+	// 对外 sessionId（QQ 来源会话标识）；内部 key 由 Agent 加 qq: 前缀与其它渠道隔离
 	sessionID := kind + ":" + target
+	sessionKey := "qq:" + sessionID
 
-	switch text {
-	case "确认", "确定", "是":
-		if value, ok := q.pending.Load(sessionID); ok {
-			q.pending.Delete(sessionID)
-			events := q.agent.HandleConfirm(sessionID, PendingAction{ID: value.(string)}, true)
-			q.reply(ctx, token, msgID, kind, target, qqText(events))
-			return
-		}
-	case "取消", "否":
-		if value, ok := q.pending.Load(sessionID); ok {
-			q.pending.Delete(sessionID)
-			events := q.agent.HandleConfirm(sessionID, PendingAction{ID: value.(string)}, false)
-			q.reply(ctx, token, msgID, kind, target, qqText(events))
-			return
-		}
+	// 同时兼容旧版简写「确定/是」「否」无编号确认
+	simpleApprove := map[string]bool{"确认": true, "确定": true, "是": true}
+	simpleCancel := map[string]bool{"取消": true, "否": true}
+
+	var approved bool
+	var ref string
+	handledConfirm := false
+	if m := qqConfirmRe.FindStringSubmatch(text); m != nil {
+		approved = m[1] == "确认"
+		ref = strings.TrimPrefix(m[2], "#")
+		handledConfirm = true
+	} else if simpleApprove[text] {
+		approved, handledConfirm = true, true
+	} else if simpleCancel[text] {
+		approved, handledConfirm = false, true
 	}
 
-	events := q.agent.HandleMessage(sessionID, text, nil)
-	for _, event := range events {
-		if event.Type == eventNeedConfirmation && event.Pending != nil {
-			q.pending.Store(sessionID, event.Pending.ID)
+	if handledConfirm {
+		if ref == "" {
+			latest := q.agent.findSessionLatestPending(sessionKey)
+			if latest == nil {
+				q.reply(ctx, token, msgID, kind, target, "当前会话没有待确认的操作（或已过期），请重新发起请求。")
+				return
+			}
+			ref = latest.ID
 		}
+		// 与 /v1/agent/confirm 完全同一条路径：服务端冻结参数 + 幂等消费 + 权限校验 + 审计
+		_, ev := q.agent.ConfirmInChannel("qq", sessionID, PendingAction{ID: ref}, approved)
+		q.reply(ctx, token, msgID, kind, target, qqText([]Event{ev}))
+		return
 	}
+
+	_, events := q.agent.HandleMessageWithChannel("qq", sessionID, text, nil, nil)
 	q.reply(ctx, token, msgID, kind, target, qqText(events))
 }
 
-// qqText 把事件流压成一段适合 QQ 的纯文本。
+// qqText 把事件流压成一段适合 QQ 的纯文本（摘要已脱敏，绝不输出敏感值明文）。
 func qqText(events []Event) string {
 	parts := make([]string, 0, 3)
 	for _, event := range events {
@@ -299,7 +313,26 @@ func qqText(events []Event) string {
 				parts = append(parts, event.Text)
 			}
 		case eventNeedConfirmation:
-			parts = append(parts, event.Text+"\n回复「确认」执行，回复「取消」放弃。")
+			if event.Pending != nil {
+				code, ttlText := "", ""
+				if event.Data != nil {
+					code = str(event.Data["code"])
+					ttlText = str(event.Data["ttlText"])
+				}
+				if ttlText == "" {
+					ttlText = "5 分钟内有效"
+				}
+				msg := "【待确认，尚未执行】" + event.Pending.Summary
+				if code != "" {
+					msg += fmt.Sprintf("\n编号 %s（动作ID %s）\n回复「确认 %s」执行 /「取消 %s」放弃（%s），也可直接回复「确认」处理最近一笔。",
+						code, event.Pending.ID, code, code, ttlText)
+				} else {
+					msg += "\n回复「确认」执行 /「取消」放弃（" + ttlText + "）。"
+				}
+				parts = append(parts, msg)
+			} else if event.Text != "" {
+				parts = append(parts, event.Text+"\n回复「确认」执行，回复「取消」放弃。")
+			}
 		case eventCandidates:
 			var b strings.Builder
 			b.WriteString(event.Text)
@@ -311,7 +344,7 @@ func qqText(events []Event) string {
 			}
 			parts = append(parts, b.String())
 		case eventError:
-			parts = append(parts, "出错了："+event.Text)
+			parts = append(parts, "执行失败："+event.Text)
 		}
 	}
 	out := strings.TrimSpace(strings.Join(parts, "\n"))
@@ -319,8 +352,8 @@ func qqText(events []Event) string {
 		out = "（已处理，但模型没有返回文本）"
 	}
 	runes := []rune(out)
-	if len(runes) > 1200 {
-		out = string(runes[:1200]) + "…"
+	if len(runes) > 1500 {
+		out = string(runes[:1500]) + "…"
 	}
 	return out
 }

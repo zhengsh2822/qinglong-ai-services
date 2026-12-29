@@ -3,11 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,13 +16,49 @@ import (
 )
 
 // QLClient 只走青龙面板官方 OpenAPI（/open/*），不调用 CLI、不拼 shell。
+// 所有业务工具统一使用 OpenAPI 应用 token（clientId/clientSecret 换取），
+// 绝不使用管理员密码登录会话或静态 token 执行写操作。
 type QLClient struct {
-	cfg   QingLongConfig
-	http  *http.Client
-	mu    sync.Mutex
-	token string
-	// id -> 任务名缓存：list_tasks 时写入，确认卡片用真实名称而不是只有 ID
-	names map[string]string
+	mu         sync.Mutex
+	cfg        QingLongConfig
+	token      string
+	names      map[string]string // id -> 任务名缓存
+	refreshMu  sync.Mutex        // 单 flight token 刷新锁
+	http       *http.Client
+	tokenCalls int // 统计换取 token 次数（用于测试验证 scope 不足不触发重登）
+}
+
+type qlHTTPResult struct {
+	HTTPStatus int
+	BizCode    int // 响应无 code 字段时为 -1
+	Raw        string
+
+	bizFailed  bool
+	bizMessage string
+}
+
+// QLError 青龙调用错误（携带结构化信息供确认事件与审计使用）。
+type QLError struct {
+	HTTPStatus  int
+	BizCode     int
+	Message     string
+	ScopeDenied bool
+	NotBound    bool
+	Root        string
+	Method      string
+}
+
+func (e *QLError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.ScopeDenied {
+		return scopeDeniedMessage(e.Root, e.Method, e.Message)
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("青龙接口返回异常（HTTP %d，code %d）", e.HTTPStatus, e.BizCode)
 }
 
 func newQLClient(cfg QingLongConfig) *QLClient {
@@ -33,62 +69,194 @@ func newQLClient(cfg QingLongConfig) *QLClient {
 	}
 }
 
-func (c *QLClient) authToken() (string, error) {
+func (c *QLClient) UpdateConfig(cfg QingLongConfig) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cfg.Token != "" {
-		return c.cfg.Token, nil
+	if cfg.ClientID != c.cfg.ClientID || cfg.ClientSecret != c.cfg.ClientSecret {
+		c.token = "" // 凭据变更，旧 token 立即作废
 	}
-	if c.token != "" {
-		return c.token, nil
+	c.cfg = cfg
+}
+
+func (c *QLClient) snapshotConfig() QingLongConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg
+}
+
+// networkErrSafe 剥离 *url.Error 里的完整 URL（换 token URL 的 query 含 client_secret，绝不能进错误/日志）。
+func networkErrSafe(err error) error {
+	if err == nil {
+		return nil
 	}
-	if c.cfg.ClientID == "" || c.cfg.ClientSecret == "" {
-		return "", fmt.Errorf("青龙未配置 token，也未配置 clientId/clientSecret")
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return fmt.Errorf("网络请求失败（%s）：%v", uerr.Op, uerr.Err)
 	}
-	endpoint := strings.TrimRight(c.cfg.BaseURL, "/") + "/open/auth/token?client_id=" +
-		url.QueryEscape(c.cfg.ClientID) + "&client_secret=" + url.QueryEscape(c.cfg.ClientSecret)
-	// 青龙 2.x 的应用 token 接口是 GET（凭据走查询参数），POST 会返回 404
+	return fmt.Errorf("网络请求失败：%s", redactText(err.Error()))
+}
+
+// exchangeToken 向 GET {base}/open/auth/token?client_id=...&client_secret=... 换取应用 token。
+func (c *QLClient) exchangeToken(cfg QingLongConfig) (string, error) {
+	endpoint := cfg.EffectiveBaseURL() + "/open/auth/token?client_id=" +
+		url.QueryEscape(cfg.ClientID) + "&client_secret=" + url.QueryEscape(cfg.ClientSecret)
+	// 青龙 2.x 应用 token 接口是 GET，POST 会 404
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("构造 token 请求失败")
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", err
+		return "", networkErrSafe(err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	redactedBody := redactText(string(data), cfg.ClientSecret)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("换取青龙 token 失败：HTTP %d %s", resp.StatusCode, truncate(string(data), 200))
+		return "", fmt.Errorf("换取青龙应用 token 失败：HTTP %d %s", resp.StatusCode, truncateRunes(redactedBody, 200))
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return "", fmt.Errorf("token 响应解析失败")
+		return "", fmt.Errorf("青龙 token 响应不是合法 JSON")
+	}
+	if codeVal, ok := parsed["code"]; ok && toInt(codeVal) != 200 {
+		msg, _ := parsed["message"].(string)
+		return "", fmt.Errorf("换取青龙应用 token 业务失败（code=%v）：%s（请检查 client_id/client_secret 是否正确）", codeVal, redactText(msg, cfg.ClientSecret))
 	}
 	token := ""
-	if v, ok := parsed["token"].(string); ok {
-		token = v
-	}
-	if token == "" {
-		if d, ok := parsed["data"].(map[string]any); ok {
-			if v, ok := d["token"].(string); ok {
-				token = v
-			}
+	if d, ok := parsed["data"].(map[string]any); ok {
+		if v, ok := d["token"].(string); ok {
+			token = v
 		}
 	}
 	if token == "" {
-		return "", fmt.Errorf("token 响应中没有 token 字段")
+		// 兼容个别旧版把 token 放在顶层
+		if v, ok := parsed["token"].(string); ok {
+			token = v
+		}
 	}
-	c.token = token
+	if token == "" {
+		return "", fmt.Errorf("青龙 token 响应 data.token 为空（业务 code 非成功或凭据错误）")
+	}
 	return token, nil
 }
 
-func (c *QLClient) do(method, path string, query map[string]string, body any) (string, error) {
-	token, err := c.authToken()
+// appToken 获取缓存的应用 token；force=true 时走单 flight 刷新（并发共用一个刷新结果）。
+func (c *QLClient) appToken(force bool, usedToken string) (string, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.mu.Lock()
+	cached := c.token
+	cfg := c.cfg
+	c.mu.Unlock()
+
+	if !cfg.HasAppCredential() {
+		return "", &QLError{NotBound: true, Message: "请先在 Core 配置中绑定青龙 OpenAPI 应用（client_id/client_secret）"}
+	}
+	// 并发请求都在等这把锁：若前一个请求已经把旧 token 换成了新 token，直接复用，不再重复刷。
+	if cached != "" && (!force || (usedToken != "" && cached != usedToken)) {
+		return cached, nil
+	}
+	tok, err := c.exchangeToken(cfg)
 	if err != nil {
 		return "", err
 	}
-	endpoint := strings.TrimRight(c.cfg.BaseURL, "/") + path
+	c.mu.Lock()
+	c.token = tok
+	c.tokenCalls++
+	c.mu.Unlock()
+	return tok, nil
+}
+
+func (c *QLClient) tokenRefreshCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tokenCalls
+}
+
+// doOpen 统一请求青龙 /open/* 接口（禁止访问 /api/* 等管理员接口）。
+// 返回原始结果与结构化错误；业务 code != 200 或 HTTP 非 2xx 都视为失败。
+func (c *QLClient) doOpen(method, fullPath string, query map[string]string, body any) (*qlHTTPResult, error) {
+	if !strings.HasPrefix(fullPath, "/open/") {
+		return nil, fmt.Errorf("内部安全限制：禁止请求非 /open/ 路径")
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	cfg := c.snapshotConfig()
+
+	bearer := ""
+	isAppToken := false
+	if cfg.HasAppCredential() {
+		isAppToken = true
+	} else if method == httpMethodGet && strings.TrimSpace(cfg.Token) != "" {
+		// 兼容只读 token：仅限显式配置的静态 token 做 GET 查询，写操作绝不用
+		bearer = strings.TrimSpace(cfg.Token)
+	} else {
+		return nil, &QLError{
+			NotBound: true, Method: method,
+			Root:    strings.Split(strings.TrimPrefix(fullPath, "/open/"), "/")[0],
+			Message: "请先在 Core 配置中绑定青龙 OpenAPI 应用（client_id/client_secret）。未绑定前写工具一律拒绝执行，绝不回退到管理员或静态 token 写面板。",
+		}
+	}
+
+	allowRefreshRetry := isAppToken
+	for attempt := 0; attempt < 2; attempt++ {
+		if isAppToken {
+			tok, err := c.appToken(attempt > 0, bearer)
+			if err != nil {
+				return nil, err
+			}
+			bearer = tok
+		}
+
+		res, err := c.doOnce(method, cfg.EffectiveBaseURL()+fullPath, query, body, bearer, cfg.ClientSecret)
+		if err != nil {
+			return nil, err
+		}
+		if rerr := res.err(); rerr != nil {
+			var qerr *QLError
+			if errors.As(rerr, &qerr) {
+				if qerr.HTTPStatus == 401 && !qerr.ScopeDenied && allowRefreshRetry && isAppToken {
+					allowRefreshRetry = false // 仅对真正的 token 失效重刷并重试一次
+					continue
+				}
+				if qerr.ScopeDenied {
+					qerr.Root = strings.Split(strings.TrimPrefix(fullPath, "/open/"), "/")[0]
+					qerr.Method = method
+				}
+			}
+			return nil, rerr
+		}
+		return res, nil
+	}
+	return nil, &QLError{HTTPStatus: 401, Message: "青龙 token 刷新后请求仍未通过认证", Method: method, Root: strings.Split(strings.TrimPrefix(fullPath, "/open/"), "/")[0]}
+}
+
+func (r *qlHTTPResult) err() error {
+	if r == nil {
+		return &QLError{Message: "无响应"}
+	}
+	// 由 doOnce 填充的隐藏字段判断
+	if r.bizFailed {
+		msg := r.bizMessage
+		if msg == "" {
+			msg = fmt.Sprintf("青龙接口业务失败（HTTP %d，code %d）", r.HTTPStatus, r.BizCode)
+		}
+		isScope := r.HTTPStatus == 401 && strings.Contains(msg, "暂无权限")
+		// 业务体里 code=401 且 message 含暂无权限（HTTP 200 或 401 包装）同样视为 scope 不足
+		if r.BizCode == 401 && strings.Contains(msg, "暂无权限") {
+			isScope = true
+		}
+		return &QLError{
+			HTTPStatus: r.HTTPStatus, BizCode: r.BizCode,
+			Message: msg, ScopeDenied: isScope,
+		}
+	}
+	return nil
+}
+
+func (c *QLClient) doOnce(method, baseEndpoint string, query map[string]string, body any, bearer, clientSecret string) (*qlHTTPResult, error) {
+	endpoint := baseEndpoint
 	if len(query) > 0 {
 		q := url.Values{}
 		for k, v := range query {
@@ -100,102 +268,216 @@ func (c *QLClient) do(method, path string, query map[string]string, body any) (s
 			endpoint += "?" + enc
 		}
 	}
-
 	var reader io.Reader
 	if body != nil {
 		payload, err := json.Marshal(body)
 		if err != nil {
-			return "", err
+			return nil, fmt.Errorf("请求参数序列化失败：%w", err)
 		}
 		reader = bytes.NewReader(payload)
 	}
 	req, err := http.NewRequest(method, endpoint, reader)
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("构造请求失败")
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", err
+		return nil, networkErrSafe(err)
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("青龙返回 HTTP %d：%s", resp.StatusCode, truncate(string(data), 300))
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw := string(data)
+
+	out := &qlHTTPResult{HTTPStatus: resp.StatusCode, BizCode: -1, Raw: raw}
+	var parsed map[string]any
+	if json.Unmarshal(data, &parsed) == nil {
+		if codeVal, ok := parsed["code"]; ok {
+			out.BizCode = toInt(codeVal)
+		} else if scVal, ok := parsed["statusCode"]; ok {
+			// 新版面板参数校验失败返回 {"statusCode":400,"message":"Validation failed","validation":{...}}
+			out.BizCode = toInt(scVal)
+		}
+		msg := firstString(parsed, "message", "msg")
+		// 提取 validation 里具体哪个字段报错（避免只给一句笼统的 Validation failed）
+		if details := extractValidationMessages(parsed["validation"]); len(details) > 0 {
+			detailStr := strings.Join(details, "；")
+			if msg == "" || strings.EqualFold(msg, "Validation failed") {
+				msg = "参数校验失败：" + detailStr
+			} else {
+				msg = msg + "（具体原因：" + detailStr + "）"
+			}
+		}
+		httpOK := resp.StatusCode >= 200 && resp.StatusCode < 300
+		bizOK := out.BizCode == -1 || out.BizCode == 200
+		if !httpOK || !bizOK {
+			out.bizFailed = true
+			if msg == "" {
+				msg = firstString(parsed, "error")
+			}
+			if msg == "" {
+				msg = truncateRunes(redactText(raw, clientSecret, bearer), 200)
+			}
+			out.bizMessage = redactText(msg, clientSecret, bearer)
+		}
+	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		out.bizFailed = true
+		out.bizMessage = fmt.Sprintf("HTTP %d：%s", resp.StatusCode, truncateRunes(redactText(raw, clientSecret, bearer), 200))
 	}
-	return string(data), nil
+	return out, nil
+}
+
+// extractValidationMessages 从青龙 Joi validation 嵌套结构中提取具体报错（如 "\"value\" is required"）。
+func extractValidationMessages(v any) []string {
+	out := make([]string, 0, 3)
+	seen := map[string]bool{}
+	var walk func(x any)
+	walk = func(x any) {
+		if len(out) >= 3 {
+			return
+		}
+		switch t := x.(type) {
+		case map[string]any:
+			if m, ok := t["message"].(string); ok && m != "" && !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+			for _, k := range sortedKeys(t) {
+				walk(t[k])
+			}
+		case []any:
+			for _, item := range t {
+				walk(item)
+			}
+		}
+	}
+	if v != nil {
+		walk(v)
+	}
+	return out
+}
+
+// encodeArrayBodyEndpoint 把模型传的 JSON 对象编码为面板要求的「对象数组 body」端点（如 POST envs / POST dependencies）。
+// 支持单对象直接展开或 {"items":[...]} 批量结构。
+func encodeArrayBodyEndpoint(method, cleanPath string, bodyMap map[string]any) (any, bool) {
+	if method != "POST" {
+		return nil, false
+	}
+	switch cleanPath {
+	case "envs", "dependencies":
+		if items, ok := bodyMap["items"].([]any); ok {
+			out := make([]any, 0, len(items))
+			for _, it := range items {
+				if m, ok := it.(map[string]any); ok {
+					out = append(out, deepCopyMap(m))
+				}
+			}
+			return out, true
+		}
+		return []any{deepCopyMap(bodyMap)}, true
+	}
+	return nil, false
+}
+
+func toInt(v any) int {
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(t))
+		return n
+	}
+	return -1
 }
 
 func (c *QLClient) get(path string, query map[string]string, maxChars int) (string, error) {
-	body, err := c.do(http.MethodGet, path, query, nil)
+	res, err := c.doOpen(http.MethodGet, path, query, nil)
 	if err != nil {
 		return "", err
 	}
-	return sanitize(body, maxChars), nil
+	return sanitize(res.Raw, maxChars), nil
 }
 
-func (c *QLClient) executeTool(name string, args map[string]any) (string, error) {
+// executeTool 执行内置工具，返回脱敏后的文本（供模型阅读）与原始 HTTP/业务元信息（供审计）。
+func (c *QLClient) executeTool(name string, args map[string]any) (string, *qlHTTPResult, error) {
 	switch name {
 	case "server_status":
-		return c.get("/open/system", nil, 3000)
+		return c.getText("/open/system", nil, 3000)
 	case "list_tasks":
-		raw, err := c.do(http.MethodGet, "/open/crons", map[string]string{
+		res, err := c.doOpen(http.MethodGet, "/open/crons", map[string]string{
 			"searchValue": str(args["search"]),
 			"page":        def(str(args["page"]), "1"),
 			"size":        def(str(args["limit"]), "20"),
 		}, nil)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		c.cacheTaskNames(raw)
-		return sanitize(raw, 3000), nil
+		c.cacheTaskNames(res.Raw)
+		return sanitize(res.Raw, 3000), res, nil
 	case "today_runs":
-		return c.get("/open/dashboard/top-count", nil, 3000)
+		return c.getText("/open/dashboard/top-count", nil, 3000)
 	case "today_successes":
-		return c.get("/open/dashboard/successes", nil, 3000)
+		return c.getText("/open/dashboard/successes", nil, 3000)
 	case "today_failures":
-		return c.get("/open/dashboard/failures", nil, 3000)
+		return c.getText("/open/dashboard/failures", nil, 3000)
 	case "runtime_status":
-		return c.get("/open/dashboard/runtime", nil, 3000)
+		return c.getText("/open/dashboard/runtime", nil, 3000)
 	case "task_trend":
-		return c.get("/open/dashboard/trend", map[string]string{
+		return c.getText("/open/dashboard/trend", map[string]string{
 			"days": def(str(args["days"]), "7"),
 		}, 3000)
 	case "label_stats":
-		return c.get("/open/dashboard/labels", nil, 3000)
+		return c.getText("/open/dashboard/labels", nil, 3000)
 	case "task_instances":
-		return c.get("/open/crons/"+url.PathEscape(str(args["id"]))+"/instances", nil, 2000)
+		return c.getText("/open/crons/"+url.PathEscape(str(args["id"]))+"/instances", nil, 2000)
 	case "list_envs":
-		return c.get("/open/envs", map[string]string{
+		res, err := c.doOpen(http.MethodGet, "/open/envs", map[string]string{
 			"searchValue": str(args["search"]),
-			"limit":       def(str(args["limit"]), "20"),
-		}, 3000)
+			"page":        "1",
+			"size":        def(str(args["limit"]), "50"),
+			"limit":       def(str(args["limit"]), "50"),
+		}, nil)
+		if err != nil {
+			return "", nil, err
+		}
+		return sanitize(res.Raw, 4000), res, nil
 	case "list_scripts":
-		return c.get("/open/scripts/files", map[string]string{
+		return c.getText("/open/scripts/files", map[string]string{
 			"limit": def(str(args["limit"]), "20"),
 		}, 3000)
 	case "task_log":
-		// 任务日志正文；不是 /open/logs 的日志文件清单。
-		body, err := c.get("/open/crons/"+url.PathEscape(str(args["id"]))+"/log", nil, 0)
+		res, err := c.doOpen(http.MethodGet, "/open/crons/"+url.PathEscape(str(args["id"]))+"/log", nil, nil)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		// 日志的结论/汇总通常在末尾，截断必须保留尾部。
-		return truncateTail(body, 6000), nil
+		// 日志的结论/汇总通常在末尾，截断必须保留尾部（先脱敏再保留尾部）
+		return truncateTail(sanitize(res.Raw, 0), 6000), res, nil
 	case "list_logs":
-		return c.listLogs(str(args["keyword"]), intArg(args["limit"], 40))
+		text, err := c.listLogs(str(args["keyword"]), intArg(args["limit"], 40))
+		return text, nil, err
 	case "read_log":
-		return c.readLog(str(args["file"]), str(args["keyword"]), str(args["date"]))
+		text, err := c.readLog(str(args["file"]), str(args["keyword"]), str(args["date"]))
+		return text, nil, err
 	case "open_api":
-		return c.openAPI(str(args["method"]), str(args["path"]), args["query"], args["body"])
+		cleanMethod := strings.ToUpper(strings.TrimSpace(str(args["method"])))
+		cleanPath, _, _ := normalizeOpenPath(str(args["path"]))
+		qm, _ := args["query"].(map[string]any)
+		bm, _ := args["body"].(map[string]any)
+		res, err := c.callOpenAPI(cleanMethod, cleanPath, qm, bm)
+		if err != nil {
+			return "", res, err
+		}
+		return sanitize(res.Raw, 6000), res, nil
 	case "run_task":
 		id := str(args["id"])
-		if _, err := c.do(http.MethodPut, "/open/crons/run", nil, []any{toNumber(id)}); err != nil {
-			return "", err
+		if _, err := c.doOpen(http.MethodPut, "/open/crons/run", nil, []any{toNumber(id)}); err != nil {
+			return "", nil, err
 		}
-		// run 只返回 accepted，补读日志让模型能总结真实结果。
+		// run 只代表请求已提交，补读最新日志辅助判断，不谎称「已完成」
 		logText := ""
 		for attempt := 0; attempt < 2; attempt++ {
 			wait := 4 * time.Second
@@ -203,24 +485,195 @@ func (c *QLClient) executeTool(name string, args map[string]any) (string, error)
 				wait = 3 * time.Second
 			}
 			time.Sleep(wait)
-			body, err := c.get("/open/crons/"+url.PathEscape(id)+"/log", nil, 4000)
-			if err == nil && strings.TrimSpace(body) != "" {
-				logText = body
+			res, err := c.doOpen(http.MethodGet, "/open/crons/"+url.PathEscape(id)+"/log", nil, nil)
+			if err == nil && res != nil && strings.TrimSpace(res.Raw) != "" {
+				logText = truncateTail(sanitize(res.Raw, 0), 2000)
 				break
 			}
 		}
 		if logText == "" {
-			return "任务已提交运行（accepted），但暂时读不到日志；请稍后再查任务日志。", nil
+			return "任务运行请求已提交（青龙返回 accepted），但暂未读到最新日志；请稍后通过 task_log 查询实际运行结果。", nil, nil
 		}
-		return "任务已提交运行（accepted）。最新日志：\n" + logText, nil
+		return "任务运行请求已提交（青龙返回 accepted）。最新日志：\n" + logText, nil, nil
 	case "stop_task":
-		if _, err := c.do(http.MethodPut, "/open/crons/stop", nil,
-			[]any{toNumber(str(args["id"]))}); err != nil {
-			return "", err
+		id := str(args["id"])
+		if _, err := c.doOpen(http.MethodPut, "/open/crons/stop", nil,
+			[]any{toNumber(id)}); err != nil {
+			return "", nil, err
 		}
-		return "停止请求已提交（accepted）。", nil
+		return "停止任务请求已提交（青龙返回 accepted，任务停止进度以后台实际状态为准）。", nil, nil
 	}
-	return "", fmt.Errorf("未知工具：%s", name)
+	return "", nil, fmt.Errorf("未知工具：%s", name)
+}
+
+func (c *QLClient) getText(path string, q map[string]string, max int) (string, *qlHTTPResult, error) {
+	res, err := c.doOpen(http.MethodGet, path, q, nil)
+	if err != nil {
+		return "", res, err
+	}
+	return sanitize(res.Raw, max), res, nil
+}
+
+// lookupByID 只读查询资源详情（绝不脱敏 value，仅供 Core 内部补齐执行参数与回读核对使用）。
+func (c *QLClient) lookupByID(root, id string) map[string]any {
+	id = strings.TrimSpace(id)
+	if id == "" || !hasValidID(id) {
+		return nil
+	}
+	// 优先 GET /open/{root}/{id}
+	if res, err := c.doOpen(http.MethodGet, "/open/"+root+"/"+url.PathEscape(id), nil, nil); err == nil && res != nil {
+		if m := extractObject(res.Raw); m != nil {
+			return m
+		}
+	}
+	// 回退列表查询匹配 id
+	res, err := c.doOpen(http.MethodGet, "/open/"+root, map[string]string{"page": "1", "size": "200", "limit": "200"}, nil)
+	if err != nil || res == nil {
+		return nil
+	}
+	var parsed any
+	if json.Unmarshal([]byte(res.Raw), &parsed) != nil {
+		return nil
+	}
+	for _, item := range extractList(parsed) {
+		if m, ok := item.(map[string]any); ok && str(m["id"]) == id {
+			return m
+		}
+	}
+	return nil
+}
+
+func (c *QLClient) findEnvsByName(name string) []map[string]any {
+	res, err := c.doOpen(http.MethodGet, "/open/envs", map[string]string{"searchValue": name, "page": "1", "size": "50"}, nil)
+	if err != nil || res == nil {
+		return nil
+	}
+	var parsed any
+	if json.Unmarshal([]byte(res.Raw), &parsed) != nil {
+		return nil
+	}
+	out := make([]map[string]any, 0, 4)
+	for _, item := range extractList(parsed) {
+		if m, ok := item.(map[string]any); ok && strings.EqualFold(str(m["name"]), name) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func extractObject(raw string) map[string]any {
+	var m map[string]any
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return nil
+	}
+	if d, ok := m["data"].(map[string]any); ok {
+		return d
+	}
+	if _, hasID := m["id"]; hasID {
+		return m
+	}
+	return nil
+}
+
+// objectIDEndpoints 是后端 body="object-id" 的 PUT 端点。
+var objectIDEndpoints = map[string]bool{
+	"PUT crons": true, "PUT envs": true, "PUT apps": true,
+	"PUT subscriptions": true, "PUT dependencies": true, "PUT crons/views": true,
+}
+
+func (c *QLClient) mergeForUpdate(cleanPath, id string, patch map[string]any) map[string]any {
+	root := strings.Split(cleanPath, "/")[0]
+	merged := map[string]any{}
+	// 按资源精确只从原对象补齐该端点 Joi 认识的必填/核心字段（不把 status/createdAt 等额外字段塞回 PUT 触发 Joi is not allowed）
+	origKeys := map[string][]string{
+		"envs":          {"name", "value", "remarks"},
+		"crons":         {"name", "command", "schedule", "isDisabled"},
+		"apps":          {"name", "scopes"},
+		"subscriptions": {"type", "url", "alias", "scheduleType"},
+		"dependencies":  {"name", "type"},
+	}
+	if orig := c.lookupByID(root, id); orig != nil {
+		keys := origKeys[root]
+		if keys == nil {
+			keys = []string{"name"}
+		}
+		for _, k := range keys {
+			if v, ok := orig[k]; ok {
+				merged[k] = v
+			}
+		}
+	}
+	merged["id"] = toNumber(id)
+	for k, v := range patch {
+		merged[k] = v
+	}
+	return merged
+}
+
+// callOpenAPI 按面板真实路由编码发送 open_api 请求（输入必须已通过 precheckOpenAPI）。
+func (c *QLClient) callOpenAPI(method, cleanPath string, queryMap, bodyMap map[string]any) (*qlHTTPResult, error) {
+	q := map[string]string{}
+	for k, v := range queryMap {
+		if s := str(v); s != "" {
+			q[k] = s
+		}
+	}
+	key := method + " " + cleanPath
+	fullPath := "/open/" + cleanPath
+
+	// PUT envs 批量 ids 明确支持的结构：{"ids":[1,2], ...变更字段}，Core 逐个执行并汇总真实结果
+	if method == "PUT" && cleanPath == "envs" && hasValidIDs(bodyMap["ids"]) {
+		ids := bodyMap["ids"].([]any)
+		results := make([]string, 0, len(ids))
+		failCount := 0
+		var lastRes *qlHTTPResult
+		for _, rawID := range ids {
+			id := str(rawID)
+			patch := map[string]any{}
+			for k, v := range bodyMap {
+				if k != "ids" {
+					patch[k] = v
+				}
+			}
+			merged := c.mergeForUpdate(cleanPath, id, patch)
+			res, err := c.doOpen(method, fullPath, q, merged)
+			lastRes = res
+			if err != nil {
+				failCount++
+				results = append(results, fmt.Sprintf("ID %s：失败（%s）", id, err.Error()))
+			} else {
+				results = append(results, fmt.Sprintf("ID %s：成功", id))
+			}
+		}
+		summary := fmt.Sprintf("批量更新环境变量完成：成功 %d 个，失败 %d 个。明细：%s",
+			len(ids)-failCount, failCount, strings.Join(results, "；"))
+		if failCount > 0 {
+			return lastRes, &QLError{HTTPStatus: 200, BizCode: 200, Message: summary}
+		}
+		return lastRes, nil
+	}
+
+	var payload any
+	if bodyMap != nil && len(bodyMap) > 0 {
+		payload = deepCopyMap(bodyMap)
+	}
+	if encoded, ok := encodeArrayBodyEndpoint(method, cleanPath, bodyMap); ok {
+		payload = encoded
+	} else if idsArrayEndpoints[key] {
+		rawIDs := firstNonNil(bodyMap["ids"], bodyMap["id"], queryMap["ids"], queryMap["id"])
+		payload = toIDList(rawIDs)
+		for _, k := range []string{"id", "ids"} {
+			delete(q, k)
+		}
+	} else if objectIDEndpoints[key] {
+		id := str(firstNonNil(bodyMap["id"], queryMap["id"]))
+		if id != "" {
+			patch := deepCopyMap(bodyMap)
+			delete(patch, "id")
+			payload = c.mergeForUpdate(cleanPath, id, patch)
+		}
+	}
+	return c.doOpen(method, fullPath, q, payload)
 }
 
 type logEntry struct {
@@ -230,10 +683,11 @@ type logEntry struct {
 
 // logFiles 把 /open/logs 的目录树压成扁平文件列表（按 key 倒序，最新在前）。
 func (c *QLClient) logFiles() ([]logEntry, error) {
-	raw, err := c.do(http.MethodGet, "/open/logs", nil, nil)
+	res, err := c.doOpen(http.MethodGet, "/open/logs", nil, nil)
 	if err != nil {
 		return nil, err
 	}
+	raw := res.Raw
 	var root struct {
 		Data []struct {
 			Children []struct {
@@ -317,7 +771,7 @@ func (c *QLClient) readLog(file, keyword, date string) (string, error) {
 	if i := strings.LastIndex(file, "/"); i >= 0 {
 		dir, name = file[:i], file[i+1:]
 	}
-	raw, err := c.do(http.MethodGet, "/open/logs/detail",
+	res, err := c.doOpen(http.MethodGet, "/open/logs/detail",
 		map[string]string{"path": dir, "file": name}, nil)
 	if err != nil {
 		return "", err
@@ -325,56 +779,13 @@ func (c *QLClient) readLog(file, keyword, date string) (string, error) {
 	var out struct {
 		Data string `json:"data"`
 	}
-	if json.Unmarshal([]byte(raw), &out) != nil {
+	if json.Unmarshal([]byte(res.Raw), &out) != nil {
 		return "", fmt.Errorf("日志内容解析失败")
 	}
 	if strings.TrimSpace(out.Data) == "" {
 		return "（日志为空）", nil
 	}
-	return "读取：" + file + "\n" + truncateTail(out.Data, 6000), nil
-}
-
-// openAPIRoots 是 open_api 允许访问的资源根，防止被用来打任意接口。
-var openAPIRoots = map[string]bool{
-	"crons": true, "subscriptions": true, "apps": true, "envs": true,
-	"configs": true, "scripts": true, "dependencies": true, "system": true,
-	"dashboard": true, "logs": true, "users": true, "auth": true,
-}
-
-// openAPI 是通用 OpenAPI 请求，path 必须落在白名单资源内。
-func (c *QLClient) openAPI(method, path string, query, body any) (string, error) {
-	method = strings.ToUpper(strings.TrimSpace(method))
-	switch method {
-	case "GET", "POST", "PUT", "DELETE":
-	default:
-		return "", fmt.Errorf("不支持的 method：%s（仅 GET/POST/PUT/DELETE）", method)
-	}
-	path = strings.TrimSpace(path)
-	path = strings.TrimPrefix(path, "/")
-	path = strings.TrimPrefix(path, "open/")
-	if path == "" {
-		return "", fmt.Errorf("path 不能为空")
-	}
-	root := path
-	if i := strings.Index(path, "/"); i >= 0 {
-		root = path[:i]
-	}
-	if !openAPIRoots[root] {
-		return "", fmt.Errorf("path 不在白名单：%s", root)
-	}
-	q := map[string]string{}
-	if m, ok := query.(map[string]any); ok {
-		for k, v := range m {
-			if s := str(v); s != "" {
-				q[k] = s
-			}
-		}
-	}
-	raw, err := c.do(method, "/open/"+path, q, body)
-	if err != nil {
-		return "", err
-	}
-	return sanitize(raw, 6000), nil
+	return "读取：" + file + "\n" + truncateTail(sanitize(out.Data, 0), 6000), nil
 }
 
 func toolDefs() []ToolDef {
@@ -417,7 +828,15 @@ func toolDefs() []ToolDef {
 			makeSchema(map[string]any{"keyword": stringProp, "limit": intProp})),
 		makeTool("read_log", "读取日志正文（保留尾部）。file 可留空，改传 keyword（任务名/脚本名）与 date（如 2026-11-13）自动找最新匹配的日志；file 与 keyword 至少给一个。",
 			makeSchema(map[string]any{"file": stringProp, "keyword": stringProp, "date": stringProp})),
-		makeTool("open_api", "通用青龙 OpenAPI 请求，仅在现有工具覆盖不到时用（订阅、应用、依赖、配置、通知日志等）。path 如 crons/views、subscriptions、apps、envs、configs、scripts、dependencies、system、dashboard、logs、users，不要带 /open 前缀；写操作会先让用户确认。",
+		makeTool("open_api", `通用青龙 OpenAPI 请求，仅在现有工具覆盖不到时用（订阅、应用、依赖、配置等）。
+参数严格为 method/path/query/body：path 不带 /open 前缀（如 envs、crons），query 为可选 object，body 为可选 JSON 对象（严禁字符串化 JSON 或直接传数组）。
+写请求（POST/PUT/DELETE）必须通过确认卡片由用户确认后才会执行，未确认前绝不会修改面板。
+严禁把修改环境变量或定时任务参数写成需要 command 的其它接口或 system/command-run 等命令执行接口（这些接口在黑名单中，调用会被本地拦截）。
+常用端点与 body 格式（body 一律传对象）：
+- 环境变量：POST envs 新增传单个对象 {name:"变量名", value:"变量值字符串", remarks:"可选备注"}（Core 会自动转成青龙 2.25+ 要求的对象数组发送；批量新增多个变量传 {"items":[{"name":"A","value":"v1"},{"name":"B","value":"v2"}]}，value 传字符串不要传数组）；PUT envs 只改 name/value/remarks（必填 id，改备注传 {id, remarks}，改值传 {id, value}，禁止在 PUT envs 传 status/isDisabled）；启用/禁用环境变量改用 PUT envs/enable、PUT envs/disable（body 传 {"ids":[id]}）；删除用 DELETE envs（body 传 {"ids":[id]}）。
+- 定时任务：POST crons（必填 name、command、schedule）；PUT crons（必填 id 加待改字段如 {id, schedule} 或 {id, isDisabled:false}，Core 会自动补齐原 command/name 防止面板报缺少 command，schedule 支持 5 段或 6 段 cron）；运行/停止优先用 run_task/stop_task 工具，也可用 PUT crons/disable、PUT crons/enable 传 {ids:[id]}。
+- 其它批量 ID 端点（subscriptions/run、subscriptions/stop、subscriptions/disable、subscriptions/enable、dependencies/reinstall、dependencies/cancel）同样传对象 {"ids":[1,2]}，Core 会按面板端点自动转换为所需数组格式。
+若只知道变量名/任务名不知道 id，必须先调 list_envs / list_tasks 或 GET envs/crons 查清楚再改，匹配到多个同名时用候选让用户指明。`,
 			makeSchema(map[string]any{
 				"method": stringProp,
 				"path":   stringProp,
@@ -471,41 +890,12 @@ func (c *QLClient) taskName(id string) string {
 	if name != "" {
 		return name
 	}
-	raw, err := c.get("/open/crons/"+url.PathEscape(id), nil, 2000)
-	if err != nil {
-		return ""
-	}
-	var root map[string]any
-	if json.Unmarshal([]byte(raw), &root) != nil {
-		return ""
-	}
-	if d, ok := root["data"].(map[string]any); ok {
-		if n := firstString(d, "name"); n != "" {
+	if m := c.lookupByID("crons", id); m != nil {
+		if n := firstString(m, "name"); n != "" {
 			return n
 		}
 	}
-	return firstString(root, "name")
-}
-
-func summarizeAction(tool string, args map[string]any, taskName string) string {
-	id := str(args["id"])
-	label := ""
-	if taskName != "" {
-		label = "「" + taskName + "」"
-	}
-	switch tool {
-	case "run_task":
-		if label != "" {
-			return "运行任务" + label + "（#" + id + "）"
-		}
-		return "运行任务 #" + id
-	case "stop_task":
-		if label != "" {
-			return "停止任务" + label + "（#" + id + "）"
-		}
-		return "停止任务 #" + id
-	}
-	return tool + " #" + id
+	return ""
 }
 
 func parseCandidates(raw string) []Candidate {
@@ -530,10 +920,13 @@ func parseCandidates(raw string) []Candidate {
 		}
 		parts := make([]string, 0, 2)
 		if v := firstString(m, "status"); v != "" {
-			parts = append(parts, v)
+			parts = append(parts, "状态="+v)
 		}
 		if v := firstString(m, "schedule"); v != "" {
 			parts = append(parts, v)
+		}
+		if v := firstString(m, "remarks"); v != "" {
+			parts = append(parts, truncateRunes(v, 30))
 		}
 		out = append(out, Candidate{ID: id, Title: title, Subtitle: strings.Join(parts, " · ")})
 	}
@@ -559,18 +952,14 @@ func extractList(root any) []any {
 	return nil
 }
 
-var sensitivePattern = regexp.MustCompile(`(?i)"(value|token|client_secret|password|secret|cookie|pt_key|pt_pin|authorization)"\s*:\s*"[^"]*"`)
-
+// sanitize 工具输出脱敏：统一走 redactText + rune 安全截断。
 func sanitize(raw string, maxChars int) string {
-	text := sensitivePattern.ReplaceAllString(raw, `"$1":"***"`)
-	return truncate(text, maxChars)
+	text := redactText(raw)
+	return truncateRunes(text, maxChars)
 }
 
 func truncate(s string, max int) string {
-	if max <= 0 || len(s) <= max {
-		return s
-	}
-	return s[:max] + fmt.Sprintf("\n…(内容已截断，仅展示前 %d 字符)", max)
+	return truncateRunes(s, max)
 }
 
 // truncateTail 保留尾部：日志的结论/汇总通常在最后，不能砍尾。

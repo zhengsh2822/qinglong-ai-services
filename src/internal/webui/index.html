@@ -3,278 +3,583 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f1115">
-<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#00c8c8">
+<meta name="color-scheme" content="dark light">
 <!-- KernelSU/APatch 内置安全区变量：没有它，KSU WebView 里 env() 恒为 0 -->
 <link rel="stylesheet" type="text/css" href="/internal/insets.css" />
-<title>AI Agent Core</title>
+<title>Qinglong AI Core</title>
 <style>
+  /* 配色跟随系统：浅色为青龙青风格，深色沿用模块品牌青。所有组件只引用 CSS 变量。 */
   :root{
-    --bg:#0f1115; --card:#171a21; --line:#262b36; --text:#e8ecf4;
-    --muted:#8b93a7; --accent:#00cccc; --danger:#ea4d3e;
-    /* KSU WebUI 注入的安全区变量；普通浏览器回落到 env() */
-    --safe-top: var(--window-inset-top, env(safe-area-inset-top, 0px));
-    --safe-bottom: var(--window-inset-bottom, env(safe-area-inset-bottom, 0px));
+    --bg:#f3f5f7; --card:#ffffff; --card2:#f6f8f9; --line:#e7ebef; --text:#1f2329;
+    --muted:#8a9099; --input:#f5f7f8; --accent:#00c8c8; --accent-soft:#e4fafa;
+    --accent-line:#8feaea; --accent-ink:#00b3b3; --on-accent:#ffffff;
+    --chip-off:#f8f9fb; --chip-off-line:#dcdfe5; --chip-off-text:#9ea4ae; --chip-off-ring:#c9cdd4;
+    --danger:#e84a3c; --danger-soft:#fdecea; --warn:#d9931e; --warn-soft:#fff5e3;
+    --topbar-bg:linear-gradient(135deg,#00cccc 0%,#00bdbd 100%); --topbar-ink:#ffffff;
+    --nav-bg:#ffffff; --tab-bar:rgba(243,245,247,.95); --menu-bg:#ffffff;
+    --shadow:0 4px 18px rgba(20,40,50,.05);
+    --safe-top:var(--window-inset-top, env(safe-area-inset-top, 0px));
+    --safe-bottom:var(--window-inset-bottom, env(safe-area-inset-bottom, 0px));
   }
-  html{background:var(--bg);-webkit-text-size-adjust:100%}
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0f1115; --card:#171a21; --card2:#1c202a; --line:#262b36; --text:#e8ecf4;
+      --muted:#8b93a7; --input:#0d0f13; --accent:#00cccc; --accent-soft:rgba(0,204,204,.12);
+      --accent-line:rgba(0,204,204,.5); --accent-ink:#3ee6e6; --on-accent:#04212a;
+      --chip-off:#141821; --chip-off-line:#2a3040; --chip-off-text:#98a1b4; --chip-off-ring:#5d667a;
+      --danger:#ea4d3e; --danger-soft:rgba(234,77,62,.14); --warn:#e5a93c; --warn-soft:rgba(229,169,60,.14);
+      --topbar-bg:linear-gradient(135deg,#00b8b8,#009e9e); --topbar-ink:#ffffff;
+      --nav-bg:#14171e; --tab-bar:rgba(15,17,21,.95); --menu-bg:#1c202a;
+      --shadow:none;
+    }
+  }
+  html{background:var(--bg);-webkit-text-size-adjust:100%;color-scheme:light dark}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   body{
-    margin:0;
-    /* 沉浸式：用 KSU 的 --window-inset-* 变量（env() 在 KSU WebView 里常为 0） */
-    padding:
-      calc(14px + var(--safe-top))
-      calc(14px + env(safe-area-inset-right, 0px))
-      calc(28px + var(--safe-bottom))
-      calc(14px + env(safe-area-inset-left, 0px));
-    background:var(--bg);color:var(--text);
-    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
-    font-size:14px;line-height:1.5;overscroll-behavior:none;
+    margin:0;background:var(--bg);color:var(--text);line-height:1.5;font-size:14px;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    overscroll-behavior:none;
   }
-  h1{font-size:17px;margin:0 0 4px;font-weight:500}
-  .sub{color:var(--muted);font-size:12px;margin-bottom:16px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
-  .card h2{font-size:13px;margin:0 0 10px;color:var(--accent);font-weight:500}
-  label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
-  input,select{width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--line);
-    background:#0d0f13;color:var(--text);font-size:13px;outline:none;font-family:inherit}
-  input:focus{border-color:var(--accent)}
-  .row{display:flex;gap:10px}
-  .row>div{flex:1;min-width:0}
-  .actions{display:flex;gap:10px;margin-top:16px}
-  .actions.wrap{flex-wrap:wrap}
-  button{flex:1;min-width:96px;padding:12px;border-radius:12px;border:none;font-size:14px;
-    background:var(--accent);color:#04212a;font-weight:600;font-family:inherit;
-    transition:transform .08s ease, filter .12s ease, opacity .15s ease}
-  button.ghost{background:transparent;border:1px solid var(--line);color:var(--text);font-weight:400}
-  button:disabled{opacity:.5}
-  /* 按下反馈：缩放 + 压暗，移动端 WebView 也能感知 */
-  button:active:not(:disabled){transform:scale(.97);filter:brightness(.88)}
-  pre{background:#0d0f13;border:1px solid var(--line);border-radius:10px;padding:10px;
-    font-size:11px;line-height:1.5;color:#b9c2d6;white-space:pre-wrap;word-break:break-all;
-    max-height:220px;overflow:auto;margin:8px 0 0}
-  .hint{font-size:11px;color:var(--muted);line-height:1.6;margin-top:8px}
-  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--danger);flex:0 0 auto}
-  .dot.on{background:var(--accent);box-shadow:0 0 6px rgba(0,204,204,.6)}
-  .pill{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;
-    padding:1px 8px;white-space:nowrap}
-  /* 轻提示：固定底部，不拦截点击，1.8s 自动消失 */
-  .toast{position:fixed;left:50%;bottom:calc(24px + var(--safe-bottom));z-index:99;
-    max-width:calc(100vw - 40px);padding:10px 16px;border-radius:12px;text-align:center;
-    background:#1f2430;border:1px solid var(--line);color:var(--text);font-size:13px;
-    box-shadow:0 10px 28px rgba(0,0,0,.45);pointer-events:none;
-    opacity:0;transform:translate(-50%,10px);
-    transition:opacity .18s ease, transform .18s ease}
-  .toast.show{opacity:1;transform:translate(-50%,0)}
-  .toast.err{border-color:var(--danger);color:#ffb7ae}
-  /* 自绘下拉：原生 select 会露出系统皮肤，与深色卡片不搭 */
-  .picker{position:relative;flex:1;min-width:0}
-  .picker-trigger{display:flex;align-items:center;justify-content:space-between;gap:8px;
-    width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--line);
-    background:#0d0f13;color:var(--text);font-size:13px;font-weight:400;font-family:inherit;
-    text-align:left;flex:none;min-width:0;transition:border-color .15s ease}
-  .picker-trigger:active:not(:disabled){transform:none;filter:none;background:#131820}
-  .picker-trigger.open{border-color:var(--accent)}
-  .picker-arrow{color:var(--muted);font-size:11px;line-height:1;transition:transform .18s ease}
+  button,input,select{font-family:inherit;outline:none}
+  button{cursor:pointer;-webkit-tap-highlight-color:transparent;transition:filter .12s ease, transform .08s ease}
+  button:active:not(:disabled){transform:scale(.98);filter:brightness(.96)}
+  button:disabled{opacity:.55;cursor:not-allowed}
+  svg.ic{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+  .text-muted{color:var(--muted)}
+  .text-accent{color:var(--accent-ink)}
+
+  /* 布局骨架 */
+  .layout{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+  .sidebar{
+    background:var(--nav-bg);border-right:1px solid var(--line);
+    padding:calc(20px + var(--safe-top)) 14px calc(18px + var(--safe-bottom));
+    position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:5px;
+  }
+  .brand{display:flex;align-items:center;gap:11px;padding:4px 8px 18px}
+  .brand-logo{width:36px;height:36px;border-radius:10px;background:var(--topbar-bg);display:grid;place-items:center;color:var(--topbar-ink);font-weight:700;font-size:16px}
+  .brand-name{font-size:15px;font-weight:650}
+  .brand-sub{font-size:11px;color:var(--muted)}
+  .nav-item{
+    display:flex;align-items:center;gap:11px;width:100%;text-align:left;
+    padding:11px 13px;border-radius:11px;border:1px solid transparent;background:transparent;
+    color:var(--muted);font-size:14px;font-weight:500;
+  }
+  .nav-item:hover{background:var(--card2);color:var(--text)}
+  .nav-item.active{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-line)}
+  .side-foot{margin-top:auto;padding:11px 12px;border-radius:11px;background:var(--card);border:1px solid var(--line);font-size:12px;color:var(--muted)}
+  .side-foot .st{display:flex;align-items:center;gap:7px;color:var(--text);font-weight:500;margin-bottom:3px}
+
+  .mobile-header-wrap{display:none}
+  .main{max-width:980px;width:100%;padding:26px 30px calc(118px + var(--safe-bottom));margin:0 auto;min-width:0}
+  .page-sec{display:none}
+  .page-sec.active{display:block}
+  .page-head{margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .page-head h1{font-size:20px;margin:0;font-weight:650}
+  .page-actions{display:flex;gap:8px;flex-wrap:wrap}
+
+  /* 卡片与控件 */
+  .card{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:16px 18px;margin-bottom:14px;box-shadow:var(--shadow);min-width:0}
+  .card h2{font-size:14.5px;margin:0 0 12px;font-weight:650;color:var(--text)}
+  .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px}
+  label.fld{display:block;font-size:13px;font-weight:600;margin:10px 0 6px;color:var(--text)}
+  label.fld .req{color:var(--danger);margin-right:3px}
+  input:not([type=checkbox]),select{
+    width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);
+    background:var(--input);color:var(--text);font-size:14px;outline:none;
+  }
+  input:focus,select:focus{border-color:var(--accent-line)}
+  input[readonly]{color:var(--muted)}
+  .row{display:flex;align-items:center;gap:8px}
+  .row .grow{flex:1;min-width:0}
+  .nowrap{flex-wrap:nowrap}
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:10px 15px;border-radius:10px;
+    border:1px solid transparent;background:var(--accent);color:var(--on-accent);font-size:13px;font-weight:600;white-space:nowrap;
+  }
+  .btn.ghost{background:transparent;border-color:var(--line);color:var(--text);font-weight:500}
+  .btn.soft{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-line)}
+  .btn.sm{padding:8px 12px;font-size:12px}
+  .hint{font-size:12px;color:var(--muted);line-height:1.6;margin-top:6px}
+  .notice{margin-top:10px;padding:9px 12px;border-radius:10px;font-size:12px;background:var(--card2);color:var(--muted);border:1px solid var(--line);line-height:1.6}
+  .pill{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:2px 9px;border-radius:99px;border:1px solid var(--line);color:var(--muted);background:var(--card);white-space:nowrap}
+  .pill.ok{border-color:var(--accent-line);color:var(--accent-ink);background:var(--accent-soft)}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--danger);flex:none}
+  .dot.on{background:var(--accent-ink);box-shadow:0 0 6px var(--accent-line)}
+  pre.code{
+    background:var(--input);border:1px solid var(--line);border-radius:10px;padding:11px;
+    font-size:12px;line-height:1.55;color:var(--text);white-space:pre-wrap;word-break:break-all;
+    margin:8px 0 0;max-height:340px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+  }
+  details.cfg{margin-top:10px}
+  details.cfg summary{cursor:pointer;font-size:12px;color:var(--muted)}
+
+  /* 统一开关组件 */
+  .switch{position:relative;width:42px;height:24px;flex:none;cursor:pointer;display:inline-block}
+  .switch input{opacity:0;width:0;height:0;position:absolute}
+  .switch .sl{position:absolute;inset:0;border-radius:99px;background:var(--chip-off-line);transition:.18s}
+  .switch .sl:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;border-radius:50%;background:#fff;transition:.18s;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+  .switch input:checked + .sl{background:var(--accent-ink)}
+  .switch input:checked + .sl:before{transform:translateX(18px)}
+  .switch-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0}
+  .switch-row + .switch-row{border-top:1px solid var(--line)}
+  .switch-row b{font-size:13px;font-weight:600}
+  .switch-row p{margin:2px 0 0;font-size:12px;color:var(--muted)}
+
+  /* 概览 */
+  .status-strip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+  .stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;min-width:0}
+  .stat .k{font-size:12px;color:var(--muted);margin-bottom:6px}
+  .stat .v{font-size:17px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .quick-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .quick{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:13px;text-align:left;color:var(--text)}
+  .quick:hover{border-color:var(--accent-line)}
+  .quick b{display:block;font-size:13.5px;margin-bottom:3px}
+  .quick span{font-size:12px;color:var(--muted)}
+
+  /* ScopePicker 权限胶囊 */
+  .scope-group-title{font-size:13px;font-weight:650;margin:16px 0 10px;color:var(--text)}
+  .scope-group-title:first-child{margin-top:12px}
+  .scope-chips{display:flex;flex-wrap:wrap;gap:10px}
+  .scope-chip{
+    display:inline-flex;align-items:center;gap:8px;padding:9px 15px 9px 11px;border-radius:10px;
+    border:1.5px solid var(--chip-off-line);background:var(--chip-off);color:var(--chip-off-text);
+    font-size:14px;font-weight:600;user-select:none;cursor:pointer;min-width:0;
+  }
+  .scope-chip .ring{width:18px;height:18px;border-radius:50%;border:1.5px solid var(--chip-off-ring);display:grid;place-items:center;flex:none}
+  .scope-chip .ring svg{width:11px;height:11px;stroke:#fff;stroke-width:3;fill:none;stroke-linecap:round;stroke-linejoin:round;opacity:0}
+  .scope-chip.checked{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink)}
+  .scope-chip.checked .ring{background:var(--accent-ink);border-color:var(--accent-ink)}
+  .scope-chip.checked .ring svg{opacity:1}
+  .scope-chip.disabled{opacity:.5;cursor:not-allowed;transform:none!important}
+  .scope-chip.custom .rm{margin-left:2px;font-size:16px;line-height:1;color:var(--accent-ink);opacity:.75;padding:0 2px}
+
+  /* 自绘下拉（复用 makePicker，全部使用变量配色） */
+  .picker{position:relative;min-width:0}
+  .picker.grow{flex:1}
+  .picker.slim{flex:0 0 auto;min-width:0}
+  .picker-trigger{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;
+    padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--input);
+    color:var(--text);font-size:13px;font-weight:400;text-align:left;white-space:nowrap;
+  }
+  .picker-trigger:hover{border-color:var(--accent-line)}
+  .picker-trigger.open{border-color:var(--accent-line)}
+  .picker-arrow{color:var(--muted);font-size:11px;transition:transform .16s ease}
   .picker-trigger.open .picker-arrow{transform:rotate(180deg)}
-  .picker-menu{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:50;
-    max-height:240px;overflow:auto;padding:6px;display:none;
-    background:#171a21;border:1px solid var(--line);border-radius:12px;
-    box-shadow:0 16px 40px rgba(0,0,0,.5)}
+  .picker-menu{
+    display:none;position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:60;
+    max-height:240px;overflow:auto;padding:6px;border-radius:12px;
+    background:var(--menu-bg);border:1px solid var(--line);box-shadow:0 12px 32px rgba(0,0,0,.22);
+  }
   .picker-menu.open{display:block}
   .picker-menu.up{top:auto;bottom:calc(100% + 6px)}
-  .picker-item{display:flex;align-items:center;justify-content:space-between;gap:8px;
-    padding:9px 10px;border-radius:8px;font-size:13px;color:var(--text);cursor:pointer}
-  .picker-item:active{background:#1f2430}
-  .picker-item.sel{color:var(--accent)}
-  .picker-check{font-size:12px;color:var(--accent)}
-  /* 小按钮（服务商 / 档位 / 获取）：与输入框同高，不抢行宽 */
-  .picker.slim{flex:0 0 auto;min-width:0}
-  .picker.slim .picker-trigger{width:auto;white-space:nowrap;gap:6px;padding:9px 12px;font-size:13px}
-  button.mini{flex:0 0 auto;min-width:0;padding:9px 12px;font-size:13px;font-weight:400}
-  .field-row{display:flex;align-items:center;gap:8px}
-  .field-row>input{flex:1;min-width:0}
-  /* 窄按钮弹出的菜单：向右对齐并加宽，避免菜单只有按钮那么宽 */
-  .picker-menu.wide{left:auto;right:0;width:min(340px,calc(100vw - 28px))}
-  .picker-text{min-width:0;overflow:hidden}
+  .picker-menu.wide{left:auto;right:0;width:min(340px, calc(100vw - 28px))}
+  .picker-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;border-radius:8px;font-size:13px;color:var(--text);cursor:pointer}
+  .picker-item:hover{background:var(--card2)}
+  .picker-item.sel{color:var(--accent-ink);background:var(--accent-soft)}
+  .picker-check{font-size:12px;color:var(--accent-ink)}
+  .picker-text{min-width:0;flex:1}
   .picker-text>div:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .picker-sub{font-size:11px;color:var(--muted);line-height:1.4;margin-top:2px;
-    white-space:normal;word-break:break-all}
-  .picker-group{font-size:11px;color:var(--muted);padding:8px 10px 2px}
-  .picker-search{width:100%;margin:2px 0 6px;padding:8px 10px;border-radius:8px;
-    border:1px solid var(--line);background:#0d0f13;color:var(--text);
-    font-size:13px;outline:none;font-family:inherit}
-  .picker-search:focus{border-color:var(--accent)}
+  .picker-sub{font-size:11px;color:var(--muted);line-height:1.4;margin-top:2px;white-space:normal;word-break:break-all}
+  .picker-group{font-size:11px;color:var(--muted);padding:7px 10px 2px}
+  .picker-search{width:100%;margin:2px 0 6px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--input);color:var(--text);font-size:13px}
   .picker-empty{font-size:12px;color:var(--muted);padding:10px}
+
+  /* 审计表 */
+  .table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:11px;margin-top:10px}
+  table.audit{width:100%;border-collapse:collapse;font-size:12.5px;min-width:620px}
+  table.audit th{background:var(--card2);color:var(--muted);font-weight:500;text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+  table.audit td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+  table.audit tr:last-child td{border-bottom:none}
+  .badge{font-size:11px;padding:2px 8px;border-radius:99px;display:inline-block;white-space:nowrap;background:var(--card2);color:var(--muted)}
+  .badge.ch-app{background:rgba(80,140,255,.14);color:#4d8dff}
+  .badge.ch-qq{background:var(--accent-soft);color:var(--accent-ink)}
+  .badge.ch-mcp{background:rgba(170,110,255,.15);color:#a06ef0}
+  .badge.ok-b{background:var(--accent-soft);color:var(--accent-ink)}
+  .badge.warn-b{background:var(--warn-soft);color:var(--warn)}
+  .badge.err-b{background:var(--danger-soft);color:var(--danger)}
+
+  /* 底部固定保存条 */
+  .savebar{
+    position:fixed;bottom:0;left:232px;right:0;z-index:40;
+    background:var(--tab-bar);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+    border-top:1px solid var(--line);padding:11px 30px calc(11px + var(--safe-bottom));
+  }
+  .savebar .inner{max-width:920px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .dirty-tip{font-size:12px;color:var(--muted)}
+  .dirty-tip b{color:var(--warn);font-weight:600}
+  .save-actions{display:flex;gap:8px}
+
+  /* 轻提示 */
+  .toast{
+    position:fixed;left:50%;top:calc(16px + var(--safe-top));z-index:99;
+    max-width:calc(100vw - 40px);padding:10px 16px;border-radius:11px;text-align:center;
+    background:var(--card);border:1px solid var(--accent-line);color:var(--text);font-size:13px;
+    box-shadow:var(--shadow);pointer-events:none;opacity:0;transform:translate(-50%,-10px);
+    transition:opacity .18s ease, transform .18s ease;
+  }
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+  .toast.err{border-color:var(--danger);color:var(--danger)}
+
+  @media (max-width: 900px){
+    .layout{display:block}
+    .sidebar{display:none}
+    .mobile-header-wrap{display:block;position:sticky;top:0;z-index:30}
+    .mobile-top{
+      display:flex;align-items:center;justify-content:space-between;gap:10px;
+      background:var(--topbar-bg);color:var(--topbar-ink);padding:calc(12px + var(--safe-top)) 15px 12px;
+    }
+    .mobile-top .t{font-size:16px;font-weight:650}
+    .mobile-top .ver{font-size:11px;background:rgba(255,255,255,.22);padding:2px 8px;border-radius:99px;font-weight:500}
+    .mobile-tabs{display:flex;gap:8px;overflow-x:auto;padding:9px 14px;background:var(--tab-bar);backdrop-filter:blur(12px);border-bottom:1px solid var(--line);scrollbar-width:none}
+    .mobile-tabs::-webkit-scrollbar{display:none}
+    .mobile-tabs .mtab{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:7px 12px;border-radius:99px;border:1px solid var(--line);background:var(--card);color:var(--muted);font-size:13px;font-weight:500}
+    .mobile-tabs .mtab.active{background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent-line)}
+    .main{padding:14px 13px calc(132px + var(--safe-bottom))}
+    .page-head h1{font-size:18px}
+    .stat-grid{grid-template-columns:repeat(2,1fr);gap:9px}
+    .grid-2,.quick-grid{grid-template-columns:1fr}
+    .card{padding:14px 13px;border-radius:13px}
+    .scope-chips{gap:9px}
+    .scope-chip{padding:8px 12px 8px 10px;font-size:13px}
+    .savebar{left:0;padding:9px 13px calc(9px + var(--safe-bottom))}
+    .savebar .inner{flex-direction:column;align-items:stretch;gap:6px}
+    .dirty-tip{font-size:11px;text-align:center}
+    .save-actions{width:100%}
+    .save-actions .btn{flex:1;padding:10px 8px;font-size:12.5px}
+    .toast{top:calc(112px + var(--safe-top))}
+  }
 </style>
 </head>
 <body>
-<h1>Qinglong AI Services</h1>
-<div class="sub">
-  <span class="pill" id="modeBadge">—</span>
-  <span id="statusDot" class="dot"></span>
-  <span id="statusText">检测中…</span>
-  <span id="deviceTime" class="pill">时间 —</span>
+
+<!-- 移动端吸顶品牌栏 + 横向滑动 Tab -->
+<div class="mobile-header-wrap">
+  <div class="mobile-top">
+    <span class="t">Qinglong AI Core</span>
+    <span class="ver" id="mVer">—</span>
+  </div>
+  <nav class="mobile-tabs" id="mobileTabs"></nav>
 </div>
 
-<div class="card" id="loginCard" style="display:none">
-  <h2>需要访问令牌</h2>
-  <label>config.json 里的 authToken（或 webui.token）</label>
-  <div class="row" style="align-items:center">
-    <input id="loginToken" type="password" placeholder="Bearer 令牌" autocomplete="current-password">
-    <button id="loginBtn" class="ghost" style="flex:0 0 auto;white-space:nowrap">进入</button>
-  </div>
-  <div class="hint">令牌只存在浏览器 localStorage，不会发到别处。没配令牌时管理 API 只接受本机访问。</div>
+<div class="layout">
+  <!-- 桌面左侧导航 -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">青</div>
+      <div>
+        <div class="brand-name">Qinglong AI Core</div>
+        <div class="brand-sub">常驻远程服务</div>
+      </div>
+    </div>
+    <div id="sideNav"></div>
+    <div class="side-foot">
+      <div class="st"><span id="sideDot" class="dot"></span><span id="sideStatus">检测中</span></div>
+      <div id="sideMode" class="text-muted">—</div>
+    </div>
+  </aside>
+
+  <main class="main" id="mainArea">
+    <!-- 服务器模式鉴权登录卡（需要令牌时自动展开） -->
+    <div class="card" id="loginCard" style="display:none">
+      <h2>需要访问令牌</h2>
+      <input id="loginToken" type="password" placeholder="authToken 或 webui.token" autocomplete="current-password">
+      <div class="row" style="margin-top:10px">
+        <button id="loginBtn" class="btn soft" type="button">进入</button>
+      </div>
+      <div class="hint">令牌仅保存在本浏览器 localStorage。</div>
+    </div>
+
+    <!-- 1. 概览 -->
+    <section class="page-sec" id="page-overview">
+      <div class="page-head">
+        <h1>概览</h1>
+        <div class="page-actions">
+          <button id="refresh" class="btn ghost sm" type="button">刷新状态</button>
+          <button class="btn soft sm" type="button" id="quickRestartBtn">重启服务</button>
+        </div>
+      </div>
+      <div class="status-strip">
+        <span class="pill" id="modeBadge">—</span>
+        <span class="pill"><span id="statusDot" class="dot"></span>&nbsp;<span id="statusText">检测中…</span></span>
+        <span class="pill" id="deviceTime">时间 —</span>
+      </div>
+      <div class="stat-grid">
+        <div class="stat"><div class="k">绑定应用</div><div class="v" id="statBound">—</div></div>
+        <div class="stat"><div class="k">本地权限范围</div><div class="v" id="statScopes">—</div></div>
+        <div class="stat"><div class="k">QQ 机器人</div><div class="v" id="statQQ">—</div></div>
+        <div class="stat"><div class="k">MCP 服务</div><div class="v" id="statMCP">—</div></div>
+      </div>
+      <div class="card">
+        <h2>快速配置</h2>
+        <div class="quick-grid">
+          <button class="quick" type="button" data-go="auth"><b>应用授权</b><span>绑定应用、勾选权限范围</span></button>
+          <button class="quick" type="button" data-go="llm"><b>模型设置</b><span>接口地址与模型参数</span></button>
+          <button class="quick" type="button" data-go="mcp"><b>MCP 接入</b><span>监听令牌与客户端配置片段</span></button>
+          <button class="quick" type="button" data-go="channels"><b>QQ 机器人</b><span>机器人参数与确认方式</span></button>
+          <button class="quick" type="button" data-go="audit"><b>日志审计</b><span>查看操作记录与输出日志</span></button>
+          <button class="quick" type="button" data-go="auth"><b>权限测试</b><span>在「应用授权」页点测试连接</span></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 应用授权（OpenAPI 绑定 + ScopePicker） -->
+    <section class="page-sec" id="page-auth">
+      <div class="page-head">
+        <h1>应用授权</h1>
+        <div class="page-actions">
+          <button class="btn soft sm" type="button" id="qlTestBtn">测试连接</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;padding:11px 12px;border-radius:11px;background:var(--card2);border:1px solid var(--line);margin-bottom:8px;flex-wrap:wrap">
+          <div>
+            <div style="font-weight:600;font-size:14px"><span class="dot on"></span> <span id="qlBindTitle">OpenAPI 应用绑定</span></div>
+            <div class="hint" id="qlBindSub" style="margin-top:3px">—</div>
+          </div>
+          <span class="pill ok" id="qlBindPill">应用 token 模式</span>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="fld" for="qlBaseUrl">面板地址</label>
+            <input id="qlBaseUrl" placeholder="http://127.0.0.1:5700">
+          </div>
+          <div>
+            <label class="fld" for="qlAppName">应用备注名</label>
+            <input id="qlAppName" placeholder="例如：自动登录">
+          </div>
+          <div>
+            <label class="fld" for="qlClientId"><span class="req">*</span>Client ID</label>
+            <input id="qlClientId" placeholder="面板应用管理的 client_id">
+          </div>
+          <div>
+            <label class="fld" for="qlClientSecret"><span class="req">*</span>Client Secret</label>
+            <div class="row nowrap">
+              <input type="password" class="grow" id="qlClientSecret" placeholder="**** 掩码保持不变则不修改" autocomplete="off">
+              <button type="button" class="btn ghost" style="padding:10px 11px" id="qlSecretEye">显示</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>本地权限范围</h2>
+        <div class="switch-row" style="padding-top:0;border:none">
+          <div><b>仅允许勾选的权限</b><p>关闭则允许应用自身的全部 scopes</p></div>
+          <label class="switch"><input type="checkbox" id="limitScopesToggle"><span class="sl"></span></label>
+        </div>
+        <div id="scopePickerBox">
+          <div class="scope-group-title">完整权限</div>
+          <div class="scope-chips" id="fullScopeChips"></div>
+
+          <div class="scope-group-title">只读权限</div>
+          <div class="scope-chips" id="readScopeChips"></div>
+
+          <div class="scope-group-title">自定义权限</div>
+          <div class="row nowrap">
+            <input type="text" class="grow" id="customScopeInput" placeholder="青龙新增的 scope key，如..." style="height:40px">
+            <button type="button" class="btn soft" id="btnAddCustom" style="height:40px;padding:0 20px;border-radius:20px">添加</button>
+          </div>
+          <div class="scope-chips" id="customScopeChips" style="margin-top:10px"></div>
+          <div class="hint">仅收窄 Core 本地权限（allowedScopes），不修改面板应用自身的 scopes。</div>
+        </div>
+        <details class="cfg">
+          <summary>查看 allowedScopes 配置值</summary>
+          <pre class="code" id="scopesPreview"></pre>
+        </details>
+      </div>
+
+      <div class="card">
+        <h2>确认策略</h2>
+        <label class="fld" for="qlConfirmTTL">确认有效期（秒）</label>
+        <input id="qlConfirmTTL" type="number" min="30" max="3600" placeholder="300">
+        <div class="switch-row" style="margin-top:6px">
+          <div><b>run_task 免确认</b><p>环境变量等敏感写操作仍需确认</p></div>
+          <label class="switch"><input type="checkbox" id="qlAutoRunTask"><span class="sl"></span></label>
+        </div>
+        <details class="cfg">
+          <summary>高级：兼容只读 Token</summary>
+          <label class="fld" for="qlToken">只读 Token（仅未绑定应用时只读查询用）</label>
+          <input id="qlToken" type="password" placeholder="一般不填" autocomplete="off">
+        </details>
+      </div>
+    </section>
+
+    <!-- 3. 模型设置 -->
+    <section class="page-sec" id="page-llm">
+      <div class="page-head"><h1>模型设置</h1></div>
+      <div class="card">
+        <label class="fld" for="llmBaseUrl">Base URL</label>
+        <div class="row nowrap">
+          <input class="grow" id="llmBaseUrl" placeholder="https://your-api-host/v1">
+          <div class="picker slim">
+            <button type="button" class="picker-trigger" id="llmBaseTrigger"><span>服务商</span><span class="picker-arrow">▾</span></button>
+            <div class="picker-menu wide" id="llmBaseMenu"></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="fld" for="llmApiKey">API Key</label>
+            <input id="llmApiKey" type="password" placeholder="API Key">
+          </div>
+          <div>
+            <label class="fld">API 协议</label>
+            <div class="picker">
+              <button type="button" class="picker-trigger" id="llmProtocolTrigger"><span id="llmProtocolLabel">OpenAI Chat</span><span class="picker-arrow">▾</span></button>
+              <div class="picker-menu" id="llmProtocolMenu"></div>
+            </div>
+          </div>
+        </div>
+        <label class="fld" for="llmModel">模型名</label>
+        <div class="row nowrap">
+          <input class="grow" id="llmModel" placeholder="填好 URL 和 Key 后点右侧「获取」">
+          <div class="picker slim">
+            <button type="button" class="picker-trigger" id="llmModelTrigger"><span id="llmModelFetchText">获取</span><span class="picker-arrow">▾</span></button>
+            <div class="picker-menu wide" id="llmModelMenu"></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="fld" for="llmTemperature">Temperature</label>
+            <div class="row nowrap">
+              <input class="grow" id="llmTemperature" placeholder="留空不传">
+              <div class="picker slim">
+                <button type="button" class="picker-trigger" id="llmTempTrigger"><span>档位</span><span class="picker-arrow">▾</span></button>
+                <div class="picker-menu wide" id="llmTempMenu"></div>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label class="fld" for="maxRounds">最大推理轮次</label>
+            <input id="maxRounds" type="number" min="1" max="8" placeholder="4">
+          </div>
+        </div>
+        <div class="switch-row" style="margin-top:8px">
+          <div><b>默认启用路由手册</b><p>App 内 useSkill 开关可覆盖此默认值</p></div>
+          <label class="switch"><input type="checkbox" id="skillEnabled"><span class="sl"></span></label>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. MCP 接入 -->
+    <section class="page-sec" id="page-mcp">
+      <div class="page-head"><h1>MCP 接入</h1></div>
+      <div class="card">
+        <h2>服务与访问令牌</h2>
+        <div class="grid-2">
+          <div>
+            <label class="fld" for="listen">监听地址</label>
+            <input id="listen" placeholder="127.0.0.1:18790">
+          </div>
+          <div>
+            <label class="fld" for="authToken">访问令牌</label>
+            <input id="authToken" type="password" placeholder="留空仅本机可访问">
+          </div>
+        </div>
+        <div class="hint" id="listenHint">改为 0.0.0.0 时必须设置访问令牌。</div>
+      </div>
+
+      <div class="card">
+        <h2>MCP 服务（7×24）</h2>
+        <div class="switch-row" style="padding-top:0;border:none">
+          <div><b>启用 MCP 端点</b></div>
+          <label class="switch"><input id="mcpEnabled" type="checkbox"><span class="sl"></span></label>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="fld" for="mcpPath">端点路径</label>
+            <input id="mcpPath" placeholder="/mcp">
+          </div>
+          <div>
+            <label class="fld" for="mcpToken">独立令牌（可空）</label>
+            <input id="mcpToken" type="password" placeholder="空则沿用访问令牌">
+          </div>
+        </div>
+        <label class="fld" for="mcpEndpoint">客户端填这个地址</label>
+        <div class="row nowrap">
+          <input class="grow" id="mcpEndpoint" readonly>
+          <button id="mcpCopy" type="button" class="btn soft">复制</button>
+        </div>
+
+        <label class="fld">客户端配置片段</label>
+        <div class="row nowrap">
+          <div class="picker grow">
+            <button type="button" class="picker-trigger" id="mcpClientTrigger"><span id="mcpClientLabel">Cursor</span><span class="picker-arrow">▾</span></button>
+            <div class="picker-menu" id="mcpClientMenu"></div>
+          </div>
+          <button id="mcpCopyClient" type="button" class="btn soft">复制</button>
+        </div>
+        <select id="mcpClient" style="display:none"></select>
+        <pre class="code" id="mcpSnippet">选择客户端后生成配置…</pre>
+        <div class="hint" id="mcpHint">片段已自动带上认证头；MCP 写操作需经 confirm_action 确认后才会执行。</div>
+      </div>
+    </section>
+
+    <!-- 5. QQ 机器人 -->
+    <section class="page-sec" id="page-channels">
+      <div class="page-head"><h1>QQ 机器人</h1></div>
+      <div class="card">
+        <div class="switch-row" style="padding-top:0;border:none">
+          <div><b>启用 QQ 机器人</b><p>官方 WebSocket 模式，无需公网 IP</p></div>
+          <label class="switch"><input id="qqEnabled" type="checkbox"><span class="sl"></span></label>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="fld" for="qqAppId">AppID</label>
+            <input id="qqAppId" placeholder="QQ 开放平台机器人 AppID">
+          </div>
+          <div>
+            <label class="fld" for="qqAppSecret">AppSecret</label>
+            <input id="qqAppSecret" type="password" placeholder="机器人密钥">
+          </div>
+        </div>
+        <div class="hint">默认 Intents 为群 @ + 私聊；凭据存于 0600 配置中。</div>
+      </div>
+      <div class="card">
+        <h2>写操作确认</h2>
+        <div class="notice">QQ 写操作默认需确认：回复「确认 编号」执行 /「取消 编号」放弃，也可直接回复「确认」处理最近一笔。QQ / App / MCP 会话互相隔离。</div>
+      </div>
+    </section>
+
+    <!-- 6. 日志审计 -->
+    <section class="page-sec" id="page-audit">
+      <div class="page-head">
+        <h1>日志审计</h1>
+        <div class="page-actions">
+          <button id="audit" type="button" class="btn soft sm">查看审计</button>
+          <button id="logs" type="button" class="btn ghost sm">查看运行日志</button>
+        </div>
+      </div>
+      <div class="card" id="auditCard">
+        <div class="row nowrap" id="auditFilterRow" style="display:none;margin-bottom:4px">
+          <input type="text" class="grow" id="auditFilterKw" placeholder="筛选变量名、路径或 decision…">
+          <button class="btn ghost sm" type="button" id="auditClearFilter">显示原文</button>
+        </div>
+        <div id="auditTableWrap"></div>
+        <pre class="code" id="out">等待操作…</pre>
+      </div>
+      <div class="card">
+        <div class="hint">配置：<span id="pathHint">/data/adb/agentcore/config.json</span>（0600）</div>
+        <div class="hint">审计：<span id="auditHint">/data/adb/agentcore/audit-日期.jsonl</span>（接口 <code>GET /v1/agent/audit?limit=50</code> 需鉴权）</div>
+      </div>
+    </section>
+  </main>
 </div>
 
-<div class="card">
-  <h2>服务</h2>
-  <div class="row">
-    <div>
-      <label>监听地址</label>
-      <input id="listen" placeholder="127.0.0.1:18790">
+<!-- 底部固定保存条 -->
+<div class="savebar">
+  <div class="inner">
+    <div class="dirty-tip" id="dirtyTip">已同步</div>
+    <div class="save-actions">
+      <button id="discard" type="button" class="btn ghost">还原</button>
+      <button id="save" type="button" class="btn">保存并重启</button>
     </div>
-    <div>
-      <label>访问令牌（可空）</label>
-      <input id="authToken" placeholder="留空仅本机可访问">
-    </div>
-  </div>
-  <label>最大推理轮次</label>
-  <input id="maxRounds" type="number" min="1" max="8" placeholder="4">
-  <div class="hint" id="listenHint">默认只监听回环，App 远程档填 http://127.0.0.1:18790。改为 0.0.0.0 时必须设置访问令牌。</div>
-</div>
-
-<div class="card">
-  <h2>MCP 服务（7×24）</h2>
-  <label style="display:flex;align-items:center;gap:8px;color:var(--text)">
-    <input id="mcpEnabled" type="checkbox" style="width:auto;margin:0">
-    <span>启用 MCP 端点</span>
-  </label>
-  <div class="row">
-    <div>
-      <label>端点路径</label>
-      <input id="mcpPath" placeholder="/mcp">
-    </div>
-    <div>
-      <label>独立令牌（可空）</label>
-      <input id="mcpToken" type="password" placeholder="空则沿用访问令牌">
-    </div>
-  </div>
-  <label>客户端填这个地址</label>
-  <div class="row" style="align-items:center">
-    <input id="mcpEndpoint" readonly>
-    <button id="mcpCopy" class="ghost" style="white-space:nowrap;flex:0 0 auto">复制</button>
-  </div>
-  <label>客户端配置片段</label>
-  <div class="row" style="align-items:center">
-    <div class="picker" id="mcpClientPicker">
-      <button type="button" class="picker-trigger" id="mcpClientTrigger">
-        <span id="mcpClientLabel">Cursor</span>
-        <span class="picker-arrow">▾</span>
-      </button>
-      <div class="picker-menu" id="mcpClientMenu"></div>
-    </div>
-    <button id="mcpCopyClient" class="ghost" style="white-space:nowrap;flex:0 0 auto">复制</button>
-  </div>
-  <select id="mcpClient" style="display:none"></select>
-  <pre id="mcpSnippet">选择客户端后生成配置…</pre>
-  <div class="hint" id="mcpHint">
-    Core 常驻运行，App 退出后仍可用 —— Cursor / Claude Code / Cherry Studio 的 7×24 接入走这里。
-    监听 <code>0.0.0.0</code> 时地址自动取手机当前局域网 IP（换网络后重开本页刷新）。
-    片段已自动带上认证头（优先「独立令牌」，为空用上方「访问令牌」），含令牌请注意不要外发。
   </div>
 </div>
 
-<div class="card">
-  <h2>模型（OpenAI 兼容）</h2>
-  <label>Base URL</label>
-  <div class="field-row">
-    <input id="llmBaseUrl" placeholder="https://your-api-host/v1">
-    <div class="picker slim">
-      <button type="button" class="picker-trigger" id="llmBaseTrigger">
-        <span>服务商</span>
-        <span class="picker-arrow">▾</span>
-      </button>
-      <div class="picker-menu wide" id="llmBaseMenu"></div>
-    </div>
-  </div>
-  <label>API Key</label>
-  <input id="llmApiKey" type="password" placeholder="API Key">
-  <label>API 协议</label>
-  <div class="picker">
-    <button type="button" class="picker-trigger" id="llmProtocolTrigger">
-      <span id="llmProtocolLabel">OpenAI Chat</span>
-      <span class="picker-arrow">▾</span>
-    </button>
-    <div class="picker-menu" id="llmProtocolMenu"></div>
-  </div>
-  <label>模型名</label>
-  <div class="field-row">
-    <input id="llmModel" placeholder="填好 URL 和 Key 后点右侧「获取」">
-    <div class="picker slim">
-      <button type="button" class="picker-trigger" id="llmModelTrigger">
-        <span id="llmModelFetchText">获取</span>
-        <span class="picker-arrow">▾</span>
-      </button>
-      <div class="picker-menu wide" id="llmModelMenu"></div>
-    </div>
-  </div>
-  <label>temperature（留空不传）</label>
-  <div class="field-row">
-    <input id="llmTemperature" placeholder="留空则不传；不确定就留空">
-    <div class="picker slim">
-      <button type="button" class="picker-trigger" id="llmTempTrigger">
-        <span>档位</span>
-        <span class="picker-arrow">▾</span>
-      </button>
-      <div class="picker-menu wide" id="llmTempMenu"></div>
-    </div>
-  </div>
-  <div class="hint">「获取」会按当前 Base URL / Key / 协议拉取服务商模型列表，选中后自动回填；
-    temperature 越低回答越固定，管理青龙建议 0 或 0.2。</div>
-</div>
-
-<div class="card">
-  <h2>青龙面板</h2>
-  <label>面板地址</label>
-  <input id="qlBaseUrl" placeholder="http://127.0.0.1:5700">
-  <label>应用 Token（与应用凭据二选一）</label>
-  <input id="qlToken" type="password" placeholder="面板「系统设置 → 应用设置」创建">
-  <div class="row">
-    <div>
-      <label>Client ID</label>
-      <input id="qlClientId" placeholder="可选">
-    </div>
-    <div>
-      <label>Client Secret</label>
-      <input id="qlClientSecret" type="password" placeholder="可选">
-    </div>
-  </div>
-  <div class="hint">建议只授予 crons / dashboard / logs / envs / scripts / system 的只读权限；需要运行任务再加 crons 写权限。</div>
-</div>
-
-<div class="card">
-  <h2>QQ 机器人（WebSocket）</h2>
-  <label style="display:flex;align-items:center;gap:8px;color:var(--text)">
-    <input id="qqEnabled" type="checkbox" style="width:auto;margin:0">
-    <span>启用 QQ 机器人</span>
-  </label>
-  <label>AppID</label>
-  <input id="qqAppId" placeholder="QQ 开放平台机器人 AppID">
-  <label>AppSecret</label>
-  <input id="qqAppSecret" type="password" placeholder="机器人密钥">
-  <div class="hint">消息接收方式选 WebSocket（不需要公网 IP）；Intents 用默认的「群 @ + 私聊」。凭据存在 0600 的 config.json。</div>
-</div>
-
-<div class="actions">
-  <button id="save">保存并重启</button>
-  <button id="refresh" class="ghost">刷新状态</button>
-</div>
-<div class="actions">
-  <button id="logs" class="ghost">查看运行日志</button>
-  <button id="audit" class="ghost">查看审计</button>
-</div>
-<pre id="out">等待操作…</pre>
-<div class="hint">配置：<span id="pathHint">/data/adb/agentcore/config.json</span>（0600）· 审计：<span id="auditHint">/data/adb/agentcore/audit.jsonl</span></div>
+<div class="toast" id="toast"></div>
 
 <script>
 const CFG = '/data/adb/agentcore/config.json';
@@ -284,9 +589,11 @@ const MODULE_DIR = '/data/adb/modules/ksu_agent_core';
 
 // 同一个页面跑在两种形态下：
 //   KSU   —— 管理器注入 ksu.exec()，直接跑 root 命令读写 /data/adb/agentcore
-//   服务器 —— 进程自带本页（Qinglong AI Services 内置 WebUI），改走 /api/*
+//   服务器 —— 进程自带本页（内置 WebUI），改走 /api/*
 const KSU_MODE = !!(window.ksu && window.ksu.exec);
 let SERVER_INFO = null;
+let dirty = false;
+let currentPage = 'overview';
 
 function exec(cmd){
   return new Promise((resolve, reject) => {
@@ -297,7 +604,6 @@ function exec(cmd){
   });
 }
 
-// 服务器模式的令牌：存 localStorage，随每次请求带 Bearer
 let TOKEN = '';
 try { TOKEN = localStorage.getItem('qas.token') || ''; } catch(e){ TOKEN = ''; }
 function setToken(t){
@@ -328,9 +634,7 @@ async function apiFetch(path, opts){
   return ct.indexOf('application/json') >= 0 ? res.json() : res.text();
 }
 
-// 重启服务：优先走模块自带 action.sh（结束旧进程 + 重建 watchdog + 立即拉起）。
-// 老实现只 kill 旧进程、指望 watchdog 5 秒轮询拉起；watchdog 被系统回收后就再没人
-// 启动服务，表现就是「保存并重启」点了完全没反应。
+// 重启服务：走模块自带 action.sh（结束旧进程 + 重建 watchdog + 立即拉起），回退再 kill + service.sh
 async function ksuRestart(){
   return exec(
     'D=' + MODULE_DIR + '; ' +
@@ -340,13 +644,24 @@ async function ksuRestart(){
   );
 }
 
-// KSU 后端：沿用原来的 shell 命令，行为不变
+// KSU 后端：优先通过二进制的 -print-config-safe 输出脱敏配置，避免 clientSecret 明文进入页面 DOM
 const ksuBackend = {
   mode: 'ksu',
   async readConfig(){
+    const bin = MODULE_DIR + '/bin/agentcore';
+    const safe = await exec(bin + ' -print-config-safe -config ' + CFG + ' 2>/dev/null');
+    if (safe.errno === 0 && String(safe.stdout || '').trim().startsWith('{')) {
+      try { return JSON.parse(safe.stdout); } catch(e){}
+    }
     const r = await exec('cat ' + CFG);
     if (r.errno !== 0 || !String(r.stdout).trim()) return null;
-    return JSON.parse(r.stdout);
+    const cfg = JSON.parse(r.stdout);
+    if (cfg.qinglong && typeof cfg.qinglong.clientSecret === 'string' && cfg.qinglong.clientSecret) {
+      const sec = cfg.qinglong.clientSecret;
+      cfg.qinglong.clientSecret = sec.length > 4 ? ('****' + sec.slice(-4)) : '****';
+      cfg.qinglong.clientSecretConfigured = true;
+    }
+    return cfg;
   },
   async saveConfig(json){
     const cmd = 'mkdir -p ' + DATA + ' && echo ' + b64(json) +
@@ -358,9 +673,10 @@ const ksuBackend = {
     await ksuRestart();
   },
   async status(){
-    const [pid, date] = await Promise.all([
+    const [pid, date, ver] = await Promise.all([
       exec('pidof ' + SERVICE),
-      exec("date '+%Y-%m-%d %H:%M:%S %Z'")
+      exec("date '+%Y-%m-%d %H:%M:%S %Z'"),
+      exec("grep '^version=' " + MODULE_DIR + "/module.prop 2>/dev/null | head -n1 | cut -d= -f2")
     ]);
     const on = pid.errno === 0 && String(pid.stdout).trim() !== '';
     let logs = '';
@@ -368,6 +684,8 @@ const ksuBackend = {
       const log = await exec('tail -n 30 ' + DATA + '/stdout.log 2>/dev/null');
       logs = log.stdout || '';
     }
+    const version = String(ver.stdout || '').trim();
+    if (version) $('mVer').textContent = 'v' + version;
     return {
       on: on,
       pid: String(pid.stdout || '').trim().split('\n')[0],
@@ -375,17 +693,18 @@ const ksuBackend = {
       logs: logs,
       label: '设备时间',
       configPath: CFG,
-      auditPath: DATA + '/audit.jsonl'
+      auditPath: DATA + '/audit-YYYY-MM-DD.jsonl',
+      version: version ? ('v' + version) : ''
     };
   },
   async logs(){
-    const r = await exec('echo "== stdout =="; tail -n 40 ' + DATA + '/stdout.log 2>/dev/null; ' +
-      'echo; echo "== 时区 =="; getprop persist.sys.timezone');
+    const r = await exec('tail -n 60 ' + DATA + '/stdout.log 2>/dev/null || echo "暂无运行日志"');
     return r.stdout || r.stderr || '暂无日志';
   },
   async audit(){
-    const r = await exec('tail -n 15 ' + DATA + '/audit.jsonl 2>/dev/null || echo "暂无审计记录"');
-    return r.stdout || r.stderr || '暂无审计记录';
+    const r = await exec('F=$(ls -t ' + DATA + '/audit-*.jsonl 2>/dev/null | head -1); ' +
+      'if [ -n "$F" ]; then tail -n 120 "$F"; else tail -n 120 ' + DATA + '/audit.jsonl 2>/dev/null || echo ""; fi');
+    return r.stdout || '';
   },
   async restart(){
     await ksuRestart();
@@ -410,6 +729,7 @@ const httpBackend = {
   async status(){
     const s = await apiFetch('/api/status');
     SERVER_INFO = s;
+    if (s.version) $('mVer').textContent = 'v' + s.version;
     return {
       on: true,
       pid: String(s.pid || ''),
@@ -423,12 +743,12 @@ const httpBackend = {
     };
   },
   async logs(){
-    const r = await apiFetch('/api/logs?lines=80');
+    const r = await apiFetch('/api/logs?lines=100');
     return r.text || r.note || '暂无日志';
   },
   async audit(){
-    const r = await apiFetch('/api/audit?lines=40');
-    return r.text || r.note || '暂无审计记录';
+    const r = await apiFetch('/api/audit?lines=150');
+    return r.text || '';
   },
   async restart(){
     await apiFetch('/api/restart', { method: 'POST' });
@@ -436,28 +756,88 @@ const httpBackend = {
 };
 
 const api = KSU_MODE ? ksuBackend : httpBackend;
-
 const $ = id => document.getElementById(id);
-const out = msg => { $('out').textContent = msg; };
 
-// 轻提示：操作结果立即可见，不用滚动到底部的输出区
+function escHtml(s){
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function b64(str){ return btoa(unescape(encodeURIComponent(str))); }
+
 let toastTimer = null;
 function toast(msg, ok){
-  let el = document.getElementById('toast');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'toast';
-    document.body.appendChild(el);
-  }
+  const el = $('toast');
   el.textContent = msg;
   el.className = 'toast show' + (ok === false ? ' err' : '');
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.className = 'toast'; }, 1800);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 2200);
 }
 
-function b64(str){ return btoa(unescape(encodeURIComponent(str))); }
+function out(msg){
+  $('out').textContent = msg;
+  $('out').style.display = '';
+  $('auditTableWrap').innerHTML = '';
+  $('auditFilterRow').style.display = 'none';
+}
 
-// 服务器模式下 /api/* 需要令牌：第一次打开页面就在这里引导填写
+function setDirty(v){
+  dirty = v;
+  $('dirtyTip').innerHTML = dirty ? '<b>有未保存更改</b>' : '已同步';
+}
+
+// 配色跟随系统：同步系统主题色到浏览器顶栏 meta
+(function initSystemTheme(){
+  const mq = window.matchMedia('(prefers-color-scheme: dark)');
+  const apply = () => {
+    const m = document.querySelector('meta[name="theme-color"]');
+    if (m) m.setAttribute('content', mq.matches ? '#00a8a8' : '#00c8c8');
+  };
+  apply();
+  if (mq.addEventListener) mq.addEventListener('change', apply);
+})();
+
+/* ── 多页导航（静态 section 显隐切换，保留所有输入与事件绑定） ── */
+const NAV_PAGES = [
+  {id:'overview', label:'概览', icon:'<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/><path d="M9 20v-6h6v6"/>'},
+  {id:'auth', label:'应用授权', icon:'<path d="M12 3 4 6v6c0 5 3.4 8.4 8 9 4.6-.6 8-4 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/>'},
+  {id:'llm', label:'模型设置', icon:'<rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>'},
+  {id:'mcp', label:'MCP 接入', icon:'<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>'},
+  {id:'channels', label:'QQ 机器人', icon:'<path d="M21 12a8 8 0 0 1-8 8H7l-4 2 1.4-4.2A8 8 0 1 1 21 12Z"/>'},
+  {id:'audit', label:'日志审计', icon:'<path d="M6 3h8l4 4v14H6V3Z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>'}
+];
+const iconSvg = inner => '<svg class="ic" viewBox="0 0 24 24">' + inner + '</svg>';
+
+function initNav(){
+  $('sideNav').innerHTML = NAV_PAGES.map(p =>
+    '<button type="button" class="nav-item' + (p.id === currentPage ? ' active' : '') + '" data-nav="' + p.id + '">' +
+    iconSvg(p.icon) + '<span>' + p.label + '</span></button>').join('');
+  $('mobileTabs').innerHTML = NAV_PAGES.map(p =>
+    '<button type="button" class="mtab' + (p.id === currentPage ? ' active' : '') + '" data-nav="' + p.id + '">' +
+    iconSvg(p.icon) + '<span>' + p.label + '</span></button>').join('');
+  document.querySelectorAll('[data-nav]').forEach(btn => {
+    btn.addEventListener('click', () => goPage(btn.getAttribute('data-nav')));
+  });
+  document.querySelectorAll('[data-go]').forEach(btn => {
+    btn.addEventListener('click', () => goPage(btn.getAttribute('data-go')));
+  });
+}
+
+function goPage(id){
+  if (!NAV_PAGES.some(p => p.id === id)) return;
+  currentPage = id;
+  closeAllPickers();
+  NAV_PAGES.forEach(p => {
+    const sec = $('page-' + p.id);
+    if (sec) sec.classList.toggle('active', p.id === id);
+  });
+  document.querySelectorAll('[data-nav]').forEach(el => {
+    el.classList.toggle('active', el.getAttribute('data-nav') === id);
+  });
+  window.scrollTo(0, 0);
+}
+
+/* ── 登录卡（服务器模式鉴权） ── */
 function showLogin(){
   $('loginCard').style.display = '';
   $('loginToken').value = TOKEN;
@@ -466,8 +846,125 @@ function showLogin(){
   try { $('loginToken').focus(); } catch(e){}
 }
 
-// 原始配置：保存时以它为底，页面没编辑的字段（skill / dns / protocol / webui…）
-// 原样带回去，避免整文件覆盖把小众配置项冲掉。
+/* ── ScopePicker 权限胶囊组件（仅作用于 Core 本地 allowedScopes） ── */
+const SCOPE_FULL = [
+  {key:'crons', label:'定时任务'},{key:'envs', label:'环境变量'},{key:'configs', label:'配置文件'},
+  {key:'scripts', label:'脚本管理'},{key:'logs', label:'任务日志'},{key:'dependencies', label:'依赖管理'},
+  {key:'subscriptions', label:'订阅管理'},{key:'system', label:'系统信息'},{key:'dashboard', label:'仪表盘'},
+  {key:'apps', label:'应用管理'}
+];
+const SCOPE_READ = [
+  {key:'crons:read', label:'定时任务（只读）', full:'crons'},
+  {key:'envs:read', label:'环境变量（只读）', full:'envs'},
+  {key:'configs:read', label:'配置文件（只读）', full:'configs'},
+  {key:'scripts:read', label:'脚本管理（只读）', full:'scripts'},
+  {key:'logs:read', label:'任务日志（只读）', full:'logs'},
+  {key:'dependencies:read', label:'依赖管理（只读）', full:'dependencies'},
+  {key:'subscriptions:read', label:'订阅管理（只读）', full:'subscriptions'},
+  {key:'dashboard:read', label:'仪表盘（只读）', full:'dashboard'}
+];
+const scopeState = { limit:false, selected:[], custom:[] };
+
+function isKnownScope(k){
+  return SCOPE_FULL.some(f => f.key === k) || SCOPE_READ.some(r => r.key === k);
+}
+
+function loadScopeState(raw){
+  if (Array.isArray(raw) && raw.length > 0) {
+    scopeState.limit = true;
+    scopeState.selected = raw.map(String);
+    scopeState.custom = scopeState.selected.filter(k => !isKnownScope(k));
+  } else {
+    scopeState.limit = false;
+    scopeState.selected = [];
+    scopeState.custom = [];
+  }
+  renderScopePicker();
+}
+
+function renderScopePicker(){
+  const sel = new Set(scopeState.limit ? scopeState.selected : []);
+  const mkChip = (item, isCustom) => {
+    const ck = sel.has(item.key);
+    const dis = !scopeState.limit;
+    return '<button type="button" class="scope-chip' + (ck ? ' checked' : '') + (isCustom ? ' custom' : '') +
+      (dis ? ' disabled' : '') + '" data-scope="' + escHtml(item.key) + '">' +
+      '<span class="ring"><svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.5 9.5 3.5"/></svg></span>' +
+      '<span>' + escHtml(item.label) + '</span>' +
+      (isCustom ? '<span class="rm" data-rm-scope="' + escHtml(item.key) + '">×</span>' : '') +
+      '</button>';
+  };
+  $('fullScopeChips').innerHTML = SCOPE_FULL.map(it => mkChip(it, false)).join('');
+  $('readScopeChips').innerHTML = SCOPE_READ.map(it => {
+    const covered = sel.has(it.full) && !sel.has(it.key);
+    const ck = sel.has(it.key);
+    const cls = 'scope-chip' + (ck ? ' checked' : '') + ((!scopeState.limit || covered) ? ' disabled' : '');
+    return '<button type="button" class="' + cls + '" data-scope="' + it.key + '" title="' + (covered ? '已包含上方完整权限' : it.key) + '">' +
+      '<span class="ring"><svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.5 9.5 3.5"/></svg></span>' +
+      '<span>' + escHtml(it.label) + '</span></button>';
+  }).join('');
+  $('customScopeChips').innerHTML = scopeState.custom.map(k => mkChip({key:k, label:k}, true)).join('');
+
+  $('limitScopesToggle').checked = scopeState.limit;
+  $('scopePickerBox').style.opacity = scopeState.limit ? '1' : '.55';
+  $('btnAddCustom').disabled = !scopeState.limit;
+  $('scopesPreview').textContent = JSON.stringify({ qinglong:{ allowedScopes: scopeState.limit ? scopeState.selected : [] } }, null, 2);
+
+  document.querySelectorAll('[data-scope]').forEach(b => {
+    b.onclick = () => toggleScope(b.getAttribute('data-scope'));
+  });
+  $('customScopeChips').querySelectorAll('[data-rm-scope]').forEach(x => {
+    x.onclick = (ev) => {
+      ev.stopPropagation();
+      const k = x.getAttribute('data-rm-scope');
+      scopeState.custom = scopeState.custom.filter(i => i !== k);
+      scopeState.selected = scopeState.selected.filter(i => i !== k);
+      renderScopePicker();
+      setDirty(true);
+    };
+  });
+}
+
+function toggleScope(key){
+  if (!scopeState.limit) return;
+  const arr = scopeState.selected.slice();
+  const idx = arr.indexOf(key);
+  if (idx >= 0) {
+    arr.splice(idx, 1);
+  } else {
+    const r = SCOPE_READ.find(r => r.key === key);
+    if (r && arr.includes(r.full)) return;
+    const next = arr.filter(x => x !== key + ':read');
+    next.push(key);
+    scopeState.selected = next;
+    renderScopePicker();
+    setDirty(true);
+    return;
+  }
+  scopeState.selected = arr;
+  renderScopePicker();
+  setDirty(true);
+}
+
+function addCustomScope(){
+  if (!scopeState.limit){ toast('请先开启「仅允许勾选的权限」', false); return; }
+  const inp = $('customScopeInput');
+  const key = (inp.value || '').trim();
+  if (!key){ toast('请输入 scope key', false); return; }
+  if (!/^[A-Za-z0-9_:-]{1,64}$/.test(key)){ toast('仅限字母、数字、下划线、短横线或冒号', false); return; }
+  if (scopeState.selected.includes(key)){ toast('该权限已在列表中'); return; }
+  if (isKnownScope(key)) {
+    scopeState.selected.push(key);
+  } else {
+    scopeState.custom.push(key);
+    scopeState.selected.push(key);
+  }
+  inp.value = '';
+  renderScopePicker();
+  setDirty(true);
+}
+
+/* ── 配置读写 ── */
 let RAW_CONFIG = {};
 
 function fill(cfg){
@@ -482,11 +979,22 @@ function fill(cfg){
   $('llmTemperature').value = (llm.temperature === null || llm.temperature === undefined) ? '' : llm.temperature;
   llmProtocol = normalizeProtocol(llm.protocol);
   syncProtocolLabel();
+  $('skillEnabled').checked = !(cfg.skill && cfg.skill.enabled === false);
+
   const ql = cfg.qinglong || {};
-  $('qlBaseUrl').value = ql.baseUrl || '';
+  $('qlBaseUrl').value = ql.panelBaseUrl || ql.baseUrl || '';
+  $('qlAppName').value = ql.appName || '';
   $('qlToken').value = ql.token || '';
   $('qlClientId').value = ql.clientId || '';
   $('qlClientSecret').value = ql.clientSecret || '';
+  $('qlClientSecret').placeholder = ql.clientSecretConfigured
+    ? '已配置（掩码），保持不修改或留空'
+    : 'client_secret';
+  $('qlConfirmTTL').value = ql.confirmTTLSeconds || 300;
+  $('qlAutoRunTask').checked = Array.isArray(ql.autoApproveTools) && ql.autoApproveTools.indexOf('run_task') >= 0;
+  loadScopeState(ql.allowedScopes);
+  syncBindSummary();
+
   const qq = cfg.qqbot || {};
   $('qqEnabled').checked = qq.enabled === true;
   $('qqAppId').value = qq.appId || '';
@@ -496,6 +1004,29 @@ function fill(cfg){
   $('mcpPath').value = mcp.path || '/mcp';
   $('mcpToken').value = mcp.token || '';
   syncMcpEndpoint();
+  syncOverviewCards();
+  setDirty(false);
+}
+
+function syncBindSummary(){
+  const cid = $('qlClientId').value.trim();
+  const sec = $('qlClientSecret').value.trim();
+  $('qlBindTitle').textContent = cid ? ($('qlAppName').value.trim() || '已绑定应用') : '尚未绑定 OpenAPI 应用';
+  $('qlBindSub').textContent = cid
+    ? ('Client ID：' + cid + ' · Secret：' + (sec || '未填写'))
+    : '未绑定前写工具一律拒绝执行';
+  if ($('qlBindPill').textContent !== 'token 可用') {
+    $('qlBindPill').textContent = cid && sec ? '凭据已配置' : '待绑定';
+  }
+}
+
+function syncOverviewCards(){
+  const cid = $('qlClientId').value.trim();
+  $('statBound').textContent = cid ? ($('qlAppName').value.trim() || '已绑定') : '未绑定';
+  const lim = scopeState.limit;
+  $('statScopes').textContent = lim ? (scopeState.selected.length + ' 项限制') : '跟随应用';
+  $('statQQ').textContent = $('qqEnabled').checked ? '已启用' : '未启用';
+  $('statMCP').textContent = $('mcpEnabled').checked ? '已开启' : '已关闭';
 }
 
 function collect(){
@@ -511,12 +1042,27 @@ function collect(){
     protocol: llmProtocol,
     temperature: temp === '' ? null : parseFloat(temp)
   });
+  base.skill = Object.assign({}, base.skill, {
+    enabled: $('skillEnabled').checked
+  });
+  const rawSec = $('qlClientSecret').value.trim();
+  const scopes = scopeState.limit ? scopeState.selected.slice() : [];
+  const autoTools = Array.isArray(base.qinglong && base.qinglong.autoApproveTools)
+    ? base.qinglong.autoApproveTools.filter(t => t !== 'run_task') : [];
+  if ($('qlAutoRunTask').checked) autoTools.push('run_task');
   base.qinglong = Object.assign({}, base.qinglong, {
-    baseUrl: $('qlBaseUrl').value.trim(),
+    baseUrl: $('qlBaseUrl').value.trim().replace(/\/+$/, ''),
+    appName: $('qlAppName').value.trim(),
     token: $('qlToken').value.trim(),
     clientId: $('qlClientId').value.trim(),
-    clientSecret: $('qlClientSecret').value.trim()
+    // 掩码原样带回，服务端识别 **** 前缀保留磁盘原 secret
+    clientSecret: rawSec || (base.qinglong && base.qinglong.clientSecret) || '',
+    allowedScopes: scopes,
+    confirmTTLSeconds: parseInt($('qlConfirmTTL').value || '300', 10) || 300,
+    autoApproveTools: autoTools
   });
+  delete base.qinglong.clientSecretConfigured;
+  delete base.qinglong.panelBaseUrl;
   base.qqbot = Object.assign({}, base.qqbot, {
     enabled: $('qqEnabled').checked,
     appId: $('qqAppId').value.trim(),
@@ -530,18 +1076,68 @@ function collect(){
   return base;
 }
 
-// 设备局域网 IPv4：优先默认路由的 src（出口网卡），其次第一个非回环地址
-let LAN_IP = '';
+/* ── 测试连接（KSU 走 root shell curl 脱敏；服务器走 /api/qinglong/test） ── */
+async function testQingLongConn(){
+  const btn = $('qlTestBtn');
+  if (btn.disabled) return;
+  const baseUrl = $('qlBaseUrl').value.trim().replace(/\/+$/, '');
+  const clientId = $('qlClientId').value.trim();
+  const secret = $('qlClientSecret').value.trim();
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = '测试中…';
+  try {
+    if (!baseUrl || !clientId){
+      toast('请先填写面板地址和 Client ID', false);
+      return;
+    }
+    if (!KSU_MODE){
+      const res = await apiFetch('/api/qinglong/test', {
+        method:'POST',
+        body: JSON.stringify({ baseUrl: baseUrl, clientId: clientId, clientSecret: secret })
+      });
+      toast(res && res.message ? res.message : '连接成功');
+      $('qlBindPill').textContent = 'token 可用';
+      return;
+    }
+    const sh =
+      'D=' + shq(CFG) + '; ' +
+      'B=' + shq(baseUrl) + '; C=' + shq(clientId) + '; S=' + shq(secret) + '; ' +
+      'case "$S" in ""|"****"*) S=$(sed -n \'/"qinglong"/,/}/s/.*"clientSecret"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' "$D" | head -n1);; esac; ' +
+      'R=$(curl -s -m 12 "$B/open/auth/token?client_id=$C&client_secret=$S" 2>/dev/null); ' +
+      'echo "$R" | sed -E "s/(\\"token\\"[[:space:]]*:[[:space:]]*\\")[^\\"]*(\\")/\\1<redacted>\\2/g" | head -c 800';
+    const r = await exec(sh);
+    let txt = String(r.stdout || '').trim();
+    if (secret && secret.indexOf('****') !== 0) txt = txt.split(secret).join('<redacted>');
+    if (/"code"\s*:\s*200/.test(txt) && txt.indexOf('"token"') >= 0) {
+      toast('连接成功，应用 token 可用');
+      $('qlBindPill').textContent = 'token 可用';
+    } else {
+      let msg = txt.slice(0, 100) || '无响应';
+      const m = txt.match(/"message"\s*:\s*"([^"]+)"/);
+      if (m) msg = m[1];
+      toast('连接失败：' + msg, false);
+      out('测试连接返回（已脱敏）：' + (txt || r.stderr || '空响应'));
+    }
+  } catch(e){
+    if (e.unauthorized) showLogin();
+    toast('测试失败：' + e.message, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
 
+/* ── 局域网 IP 与 MCP 端点推导 ── */
+let LAN_IP = '';
 async function detectLanIp(){
   try {
     const r = await exec("ip route get 1.1.1.1 2>/dev/null | head -n1 | awk '{for(i=1;i<=NF;i++) if($i==\"src\") print $(i+1)}'");
     if (r.errno === 0 && String(r.stdout).trim()) { LAN_IP = String(r.stdout).trim(); return; }
     const r2 = await exec("ip -4 addr 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | grep -v '^127\\.' | head -n1");
     if (r2.errno === 0 && String(r2.stdout).trim()) LAN_IP = String(r2.stdout).trim();
-  } catch(e){ /* 非 KSU 环境或命令不可用时留空 */ }
+  } catch(e){}
 }
-
 function splitListen(listen){
   const raw = String(listen || '').trim() || '127.0.0.1:18790';
   const idx = raw.lastIndexOf(':');
@@ -550,16 +1146,10 @@ function splitListen(listen){
   host = host.replace(/^\[|\]$/g, '');
   return { host: host, port: (port || '18790').trim() };
 }
-
-// MCP 端点预览：按监听范围推导 host。
-// 不能用 location.hostname —— KSU WebUI 的内部域名是 mui.kernelsu.org，
-// 拼进去会得到 http://mui.kernelsu.org:18790/mcp 这种不可用地址。
 function syncMcpEndpoint(){
   const rawPath = $('mcpPath').value.trim() || '/mcp';
   const path = rawPath.startsWith('/') ? rawPath : '/' + rawPath;
   if (!KSU_MODE) {
-    // 服务器模式：对外地址由服务端按 webui.publicUrl / 请求 Host 推导。
-    // 页面自己拼不准 —— 反向代理、域名、端口映射都可能和进程监听地址不同。
     const ep = (SERVER_INFO && SERVER_INFO.mcp && SERVER_INFO.mcp.endpoint) || (location.origin + path);
     $('mcpEndpoint').value = ep;
     renderMcpSnippet();
@@ -567,178 +1157,102 @@ function syncMcpEndpoint(){
   }
   const lp = splitListen($('listen').value);
   let host;
-  if (lp.host === '' || lp.host === '127.0.0.1' || lp.host === 'localhost') {
-    host = '127.0.0.1';
-  } else if (lp.host === '0.0.0.0' || lp.host === '::') {
-    host = LAN_IP || '127.0.0.1';
-  } else {
-    host = lp.host;
-  }
+  if (lp.host === '' || lp.host === '127.0.0.1' || lp.host === 'localhost') host = '127.0.0.1';
+  else if (lp.host === '0.0.0.0' || lp.host === '::') host = LAN_IP || '127.0.0.1';
+  else host = lp.host;
   $('mcpEndpoint').value = 'http://' + host + ':' + lp.port + path;
   renderMcpSnippet();
 }
 
-async function copyEndpoint(){
-  const text = $('mcpEndpoint').value;
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const el = $('mcpEndpoint');
-      el.removeAttribute('readonly');
-      el.select();
-      document.execCommand('copy');
-      el.setAttribute('readonly', 'readonly');
-    }
-    out('已复制：' + text);
-    toast('已复制到剪贴板');
-  } catch(e){
-    out('复制失败：' + e.message);
-    toast('复制失败，请手动选择输入框内容', false);
-  }
-}
-
-// ── MCP 客户端配置格式 ───────────────────────────────────────────────
-// 与 App 端 lib/agent/mcp_client_formats.dart 同源；新增客户端需两处同步。
-function j(obj){ return JSON.stringify(obj, null, 2); }
-function withHeaders(obj, token){
-  if (token) obj.headers = { Authorization: 'Bearer ' + token };
-  return obj;
-}
-
-const MCP_CLIENTS = [
-  { id:'cursor', name:'Cursor',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
-  { id:'claude_code', name:'Claude Code',
-    build:(u,t) => 'claude mcp add --transport http qinglong_core "' + u + '"' +
-      (t ? ' --header "Authorization: Bearer ' + t + '"' : '') },
-  { id:'codex', name:'Codex (OpenAI)',
-    build:(u,t) => 'codex mcp add qinglong_core --url "' + u + '"\n\n' +
-      '# 或写入 ~/.codex/config.toml\n[mcp_servers.qinglong_core]\nurl = "' + u + '"' +
-      (t ? '\nhttp_headers = { Authorization = "Bearer ' + t + '" }' : '') },
-  { id:'copilot', name:'GitHub Copilot',
-    build:(u,t) => j({ servers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
-  { id:'cherry', name:'Cherry Studio',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'streamableHttp', url:u }, t) } }) },
-  { id:'cline', name:'Cline / Roo Code',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'streamableHttp', url:u }, t) } }) },
-  { id:'lingma', name:'Tongyi Lingma（通义灵码）',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'streamableHttp', url:u }, t) } }) },
-  { id:'kimi', name:'Kimi (Moonshot)',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
-  { id:'doubao', name:'Doubao (MarsCode)',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
-  { id:'trae', name:'Trae',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
-  { id:'qoder', name:'Qoder',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
-  { id:'gemini', name:'Gemini CLI',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ httpUrl:u }, t) } }) },
-  { id:'windsurf', name:'Windsurf',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ serverUrl:u }, t) } }) },
-  { id:'zed', name:'Zed',
-    build:(u,t) => j({ context_servers:{ qinglong_core: withHeaders({ source:'custom', url:u }, t) } }) },
-  { id:'continue', name:'Continue',
-    build:(u,t) => 'mcpServers:\n  - name: qinglong_core\n    type: streamable-http\n    url: ' + u +
-      (t ? '\n    headers:\n      Authorization: "Bearer ' + t + '"' : '') },
-  { id:'goose', name:'Goose',
-    build:(u,t) => 'extensions:\n  qinglong_core:\n    enabled: true\n    type: streamable_http\n    uri: ' + u +
-      (t ? '\n    headers:\n      Authorization: "Bearer ' + t + '"' : '') },
-  { id:'claude_desktop', name:'Claude Desktop',
-    build:(u,t) => j({ mcpServers:{ qinglong_core:{
-      command:'npx',
-      args:['-y','mcp-remote',u].concat(t ? ['--header','Authorization: Bearer ' + t] : [])
-    } } }) },
-  { id:'generic', name:'通用 Streamable HTTP',
-    build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
-  { id:'url', name:'仅端点 URL',
-    build:(u,t) => u }
-];
-
-function currentMcpToken(){
-  return ($('mcpToken').value.trim() || $('authToken').value.trim());
-}
-
-function renderMcpSnippet(){
-  const sel = $('mcpClient');
-  if (!sel.options.length) return;
-  const client = MCP_CLIENTS.find(c => c.id === sel.value) || MCP_CLIENTS[0];
-  $('mcpSnippet').textContent = client.build($('mcpEndpoint').value, currentMcpToken());
-}
-
-async function copySnippet(){
-  const text = $('mcpSnippet').textContent;
+// 通用复制（端点与配置片段共用）
+async function copyText(text){
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
     } else {
       const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
     }
-    toast('配置片段已复制');
+    toast('已复制到剪贴板');
   } catch(e){
     toast('复制失败，请手动长按选择', false);
   }
 }
+function copyEndpoint(){ copyText($('mcpEndpoint').value); }
 
-// ── 自绘下拉 ────────────────────────────────────────────────────────
-// 原生 <select> 的皮肤由系统决定，在深色卡片里会露出一块浅色控件；
-// 这里统一抽一套自绘菜单，MCP 客户端 / 协议 / 服务商 / temperature / 模型共用。
-const PICKER_MENU_H = 246; // 菜单最大高度 240 + 6px 间距，用于判断向上弹
-const PICKERS = [];
-
-function escHtml(s){
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+// ── MCP 客户端配置格式（与 App 端 mcp_client_formats.dart 同源） ──
+function j(obj){ return JSON.stringify(obj, null, 2); }
+function withHeaders(obj, token){
+  if (token) obj.headers = { Authorization: 'Bearer ' + token };
+  return obj;
 }
+const MCP_CLIENTS = [
+  { id:'cursor', name:'Cursor', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
+  { id:'claude_code', name:'Claude Code', build:(u,t) => 'claude mcp add --transport http qinglong_core "' + u + '"' + (t ? ' --header "Authorization: Bearer ' + t + '"' : '') },
+  { id:'codex', name:'Codex (OpenAI)', build:(u,t) => 'codex mcp add qinglong_core --url "' + u + '"\n\n# 或写入 ~/.codex/config.toml\n[mcp_servers.qinglong_core]\nurl = "' + u + '"' + (t ? '\nhttp_headers = { Authorization = "Bearer ' + t + '" }' : '') },
+  { id:'copilot', name:'GitHub Copilot', build:(u,t) => j({ servers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
+  { id:'cherry', name:'Cherry Studio', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'streamableHttp', url:u }, t) } }) },
+  { id:'cline', name:'Cline / Roo Code', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'streamableHttp', url:u }, t) } }) },
+  { id:'lingma', name:'Tongyi Lingma（通义灵码）', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'streamableHttp', url:u }, t) } }) },
+  { id:'kimi', name:'Kimi (Moonshot)', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
+  { id:'doubao', name:'Doubao (MarsCode)', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
+  { id:'trae', name:'Trae', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
+  { id:'qoder', name:'Qoder', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
+  { id:'gemini', name:'Gemini CLI', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ httpUrl:u }, t) } }) },
+  { id:'windsurf', name:'Windsurf', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ serverUrl:u }, t) } }) },
+  { id:'zed', name:'Zed', build:(u,t) => j({ context_servers:{ qinglong_core: withHeaders({ source:'custom', url:u }, t) } }) },
+  { id:'continue', name:'Continue', build:(u,t) => 'mcpServers:\n  - name: qinglong_core\n    type: streamable-http\n    url: ' + u + (t ? '\n    headers:\n      Authorization: "Bearer ' + t + '"' : '') },
+  { id:'goose', name:'Goose', build:(u,t) => 'extensions:\n  qinglong_core:\n    enabled: true\n    type: streamable_http\n    uri: ' + u + (t ? '\n    headers:\n      Authorization: "Bearer ' + t + '"' : '') },
+  { id:'claude_desktop', name:'Claude Desktop', build:(u,t) => j({ mcpServers:{ qinglong_core:{ command:'npx', args:['-y','mcp-remote',u].concat(t ? ['--header','Authorization: Bearer ' + t] : []) } } }) },
+  { id:'generic', name:'通用 Streamable HTTP', build:(u,t) => j({ mcpServers:{ qinglong_core: withHeaders({ type:'http', url:u }, t) } }) },
+  { id:'url', name:'仅端点 URL', build:(u,t) => u }
+];
+function currentMcpToken(){
+  return ($('mcpToken').value.trim() || $('authToken').value.trim());
+}
+function renderMcpSnippet(){
+  const sel = $('mcpClient');
+  if (!sel || !sel.options.length) return;
+  const client = MCP_CLIENTS.find(c => c.id === sel.value) || MCP_CLIENTS[0];
+  $('mcpSnippet').textContent = client.build($('mcpEndpoint').value, currentMcpToken());
+}
+function copySnippet(){ copyText($('mcpSnippet').textContent); }
 
-// makePicker: cfg = { trigger, menu, getItems, getSelected, onSelect,
-//                     onTrigger, search, searchPlaceholder, emptyText }
-// getItems 返回 [{ id, label, sub, group }]；点击项把整条数据交给 onSelect，
-// 不把值写进 HTML 属性，避免模型名/地址里的特殊字符破坏结构。
+/* ── 可复用自绘下拉组件 makePicker ── */
+const PICKER_MENU_H = 246;
+const PICKERS = [];
 function makePicker(cfg){
   const picker = { open: false };
   let items = [];
-
   picker.close = function(){
     if (!picker.open) return;
     picker.open = false;
     cfg.menu.classList.remove('open');
     cfg.trigger.classList.remove('open');
   };
-
   picker.show = function(){
     closeAllPickers(picker);
     render();
     cfg.menu.classList.add('open');
     cfg.trigger.classList.add('open');
     picker.open = true;
-    // 先显示再量高度，才能判断向下空间够不够
     const r = cfg.trigger.getBoundingClientRect();
     const below = window.innerHeight - r.bottom;
     cfg.menu.classList.toggle('up', below < PICKER_MENU_H && r.top > below);
     const sel = cfg.menu.querySelector('.picker-item.sel');
     if (sel) cfg.menu.scrollTop = Math.max(0, sel.offsetTop - (cfg.menu.clientHeight - sel.offsetHeight) / 2);
   };
-
   picker.toggle = function(){
     if (picker.open) picker.close();
     else picker.show();
   };
-
   function render(){
     items = cfg.getItems() || [];
     const cur = cfg.getSelected ? cfg.getSelected() : null;
     let html = cfg.search
-      ? '<input class="picker-search" type="text" autocomplete="off" spellcheck="false" placeholder="' +
-        escHtml(cfg.searchPlaceholder || '搜索…') + '">'
+      ? '<input class="picker-search" type="text" autocomplete="off" spellcheck="false" placeholder="' + escHtml(cfg.searchPlaceholder || '搜索…') + '">'
       : '';
     if (!items.length){
       html += '<div class="picker-empty">' + escHtml(cfg.emptyText || '没有可选项') + '</div>';
@@ -760,7 +1274,6 @@ function makePicker(cfg){
     cfg.menu.innerHTML = html;
     const search = cfg.menu.querySelector('.picker-search');
     if (search){
-      // 搜索只切换 display、不重建 DOM，否则输入焦点和光标会丢
       search.addEventListener('input', () => {
         const q = search.value.trim().toLowerCase();
         cfg.menu.querySelectorAll('.picker-item').forEach(el => {
@@ -768,15 +1281,12 @@ function makePicker(cfg){
           const key = ((it.label || '') + ' ' + (it.sub || '') + ' ' + (it.id || '')).toLowerCase();
           el.style.display = !q || key.indexOf(q) >= 0 ? '' : 'none';
         });
-        // 过滤时隐藏分组标题，避免留下空分组
         cfg.menu.querySelectorAll('.picker-group').forEach(el => { el.style.display = q ? 'none' : ''; });
       });
     }
   }
-
   cfg.trigger.addEventListener('click', (e) => {
     e.stopPropagation();
-    // onTrigger 返回 false 表示自己接管（如「获取」按钮先拉列表再展开）
     if (cfg.onTrigger && cfg.onTrigger(picker) === false) return;
     picker.toggle();
   });
@@ -792,55 +1302,32 @@ function makePicker(cfg){
   PICKERS.push(picker);
   return picker;
 }
-
 function closeAllPickers(except){
   PICKERS.forEach(p => { if (p !== except) p.close(); });
 }
-
-// MCP 客户端仍保留隐藏的 #mcpClient 作取值源，界面交互走自绘菜单
 function syncMcpPicker(){
   const cur = $('mcpClient').value;
   const c = MCP_CLIENTS.find(x => x.id === cur) || MCP_CLIENTS[0];
   $('mcpClientLabel').textContent = c.name;
 }
-
 function initMcpClients(){
   const sel = $('mcpClient');
-  sel.innerHTML = MCP_CLIENTS
-    .map(c => '<option value="' + c.id + '">' + c.name + '</option>')
-    .join('');
+  sel.innerHTML = MCP_CLIENTS.map(c => '<option value="' + c.id + '">' + c.name + '</option>').join('');
   if (!MCP_CLIENTS.some(c => c.id === sel.value)) sel.value = MCP_CLIENTS[0].id;
   syncMcpPicker();
 }
 
-makePicker({
-  trigger: $('mcpClientTrigger'),
-  menu: $('mcpClientMenu'),
-  getItems: () => MCP_CLIENTS.map(c => ({ id: c.id, label: c.name })),
-  getSelected: () => $('mcpClient').value,
-  onSelect: it => {
-    $('mcpClient').value = it.id;
-    syncMcpPicker();
-    renderMcpSnippet();
-  }
-});
-
-// ── 模型服务商 / 协议 / temperature 档位 ────────────────────────────
-// 与 App 端 lib/agent/agent_llm_options.dart 同源；新增服务商需两处同步。
 const LLM_PROTOCOLS = [
   { id:'openai_chat', label:'OpenAI Chat', sub:'兼容面最广，绝大多数服务商选这个' },
   { id:'openai_responses', label:'OpenAI Responses', sub:'OpenAI 官方新接口 /v1/responses' },
   { id:'anthropic', label:'Anthropic Messages', sub:'Claude 官方与 Anthropic 兼容端点' }
 ];
-
 function protocolLabel(id){
   if (id === 'anthropic') return 'Anthropic';
   if (id === 'openai_responses') return 'OpenAI Responses';
   return 'OpenAI 兼容';
 }
-
 const LLM_BASE_PRESETS = [
-  // 国内
   { name:'DeepSeek', url:'https://api.deepseek.com/v1', group:'国内', protocol:'openai_chat' },
   { name:'通义千问（阿里云百炼）', url:'https://dashscope.aliyuncs.com/compatible-mode/v1', group:'国内', protocol:'openai_chat' },
   { name:'智谱 GLM', url:'https://open.bigmodel.cn/api/paas/v4', group:'国内', protocol:'openai_chat' },
@@ -857,7 +1344,6 @@ const LLM_BASE_PRESETS = [
   { name:'百川智能', url:'https://api.baichuan-ai.com/v1', group:'国内', protocol:'openai_chat' },
   { name:'小米 MiMo', url:'https://api.xiaomimimo.com/v1', group:'国内', protocol:'openai_chat' },
   { name:'小米 MiMo（Anthropic）', url:'https://api.xiaomimimo.com/anthropic', group:'国内', protocol:'anthropic' },
-  // 国际
   { name:'OpenAI', url:'https://api.openai.com/v1', group:'国际', protocol:'openai_chat' },
   { name:'OpenAI（Responses）', url:'https://api.openai.com/v1', group:'国际', protocol:'openai_responses' },
   { name:'Anthropic Claude', url:'https://api.anthropic.com', group:'国际', protocol:'anthropic' },
@@ -866,13 +1352,10 @@ const LLM_BASE_PRESETS = [
   { name:'OpenRouter', url:'https://openrouter.ai/api/v1', group:'国际', protocol:'openai_chat' },
   { name:'Mistral', url:'https://api.mistral.ai/v1', group:'国际', protocol:'openai_chat' },
   { name:'Groq', url:'https://api.groq.com/openai/v1', group:'国际', protocol:'openai_chat' },
-  // 本地 / 自建
   { name:'Ollama（本机）', url:'http://127.0.0.1:11434/v1', group:'本地/自建', protocol:'openai_chat' },
   { name:'LM Studio（本机）', url:'http://127.0.0.1:1234/v1', group:'本地/自建', protocol:'openai_chat' },
   { name:'one-api / new-api（改地址）', url:'http://192.168.1.100:3000/v1', group:'本地/自建', protocol:'openai_chat' }
 ];
-
-// temperature 常用档位：只描述回答随机性，避免被误解成模型思考模式
 const LLM_TEMP_PRESETS = [
   { value:'', label:'留空（不传）', sub:'不确定就选它，不会向模型发送该参数' },
   { value:'0', label:'0', sub:'回答最固定，同一问题结果基本一致' },
@@ -881,7 +1364,6 @@ const LLM_TEMP_PRESETS = [
   { value:'0.7', label:'0.7', sub:'变化明显，执行指令容易不稳定' },
   { value:'1.0', label:'1.0', sub:'每次差异大，不建议用于自动化' }
 ];
-
 let llmProtocol = 'openai_chat';
 let modelOptions = [];
 let modelFetchKey = '';
@@ -892,67 +1374,17 @@ function normalizeProtocol(raw){
   if (p === 'openai_responses' || p === 'openai_response' || p === 'responses') return 'openai_responses';
   return 'openai_chat';
 }
-
 function syncProtocolLabel(){
   const p = LLM_PROTOCOLS.find(x => x.id === llmProtocol) || LLM_PROTOCOLS[0];
   $('llmProtocolLabel').textContent = p.label;
 }
-
-// Base URL 快捷选择：回填地址并按名单联动协议（地址仍可手动修改）
-makePicker({
-  trigger: $('llmBaseTrigger'),
-  menu: $('llmBaseMenu'),
-  getItems: () => LLM_BASE_PRESETS.map((p, i) => ({
-    id: String(i), label: p.name, group: p.group,
-    sub: p.group + ' · ' + protocolLabel(p.protocol)
-  })),
-  // 地址允许手改，不做精确匹配高亮，避免「选了 A 却显示 B 选中」
-  getSelected: () => null,
-  onSelect: it => {
-    const p = LLM_BASE_PRESETS[+it.id];
-    if (!p) return;
-    $('llmBaseUrl').value = p.url;
-    llmProtocol = p.protocol;
-    syncProtocolLabel();
-    toast('已填入 ' + p.name + ' · ' + protocolLabel(p.protocol));
-  }
-});
-
-makePicker({
-  trigger: $('llmProtocolTrigger'),
-  menu: $('llmProtocolMenu'),
-  getItems: () => LLM_PROTOCOLS.map(p => ({ id: p.id, label: p.label, sub: p.sub })),
-  getSelected: () => llmProtocol,
-  onSelect: it => { llmProtocol = it.id; syncProtocolLabel(); }
-});
-
-makePicker({
-  trigger: $('llmTempTrigger'),
-  menu: $('llmTempMenu'),
-  getItems: () => LLM_TEMP_PRESETS.map((t, i) => ({ id: String(i), label: t.label, sub: t.sub })),
-  getSelected: () => {
-    const cur = $('llmTemperature').value.trim();
-    const idx = LLM_TEMP_PRESETS.findIndex(t => t.value === cur);
-    return idx >= 0 ? String(idx) : null;
-  },
-  onSelect: it => {
-    const t = LLM_TEMP_PRESETS[+it.id];
-    if (t) $('llmTemperature').value = t.value;
-  }
-});
-
-// 单引号安全包裹：Base URL 里出现单引号也不至于把命令拆坏
 function shq(s){
   return "'" + String(s == null ? '' : s).replace(/'/g, "'\\''") + "'";
 }
-
-// 按当前输入拉取模型列表：服务器模式走后端代理（浏览器直连会被 CORS 拦），
-// KSU 模式页面拿不到 /api/*，用 ksu.exec 调二进制的 -list-models 子命令。
 async function fetchModelOptions(baseUrl, apiKey, protocol){
   if (!KSU_MODE){
     const res = await apiFetch('/api/llm/models', {
-      method: 'POST',
-      body: JSON.stringify({ baseUrl: baseUrl, apiKey: apiKey, protocol: protocol })
+      method: 'POST', body: JSON.stringify({ baseUrl: baseUrl, apiKey: apiKey, protocol: protocol })
     });
     return Array.isArray(res && res.models) ? res.models : [];
   }
@@ -966,13 +1398,10 @@ async function fetchModelOptions(baseUrl, apiKey, protocol){
   if (text){
     try { data = JSON.parse(text.split('\n').filter(Boolean).pop()); } catch(e){ data = null; }
   }
-  if (!data){
-    throw new Error(String(r.stderr || '').trim() || '调用 agentcore 失败，请确认模块已启动');
-  }
+  if (!data) throw new Error(String(r.stderr || '').trim() || '调用 agentcore 失败，请确认模块已启动');
   if (data.ok !== true) throw new Error(data.error || '获取失败');
   return Array.isArray(data.models) ? data.models : [];
 }
-
 async function fetchModels(picker){
   const btn = $('llmModelTrigger');
   if (btn.disabled) return;
@@ -985,7 +1414,6 @@ async function fetchModels(picker){
     return;
   }
   const sig = baseUrl + '|' + apiKey + '|' + protocol;
-  // 同一组参数已经拉过就直接展开，避免每次点开都打一次接口
   if (modelOptions.length && sig === modelFetchKey){ picker.show(); return; }
   const label = $('llmModelFetchText');
   const old = label.textContent;
@@ -1011,28 +1439,63 @@ async function fetchModels(picker){
   }
 }
 
-makePicker({
-  trigger: $('llmModelTrigger'),
-  menu: $('llmModelMenu'),
-  search: true,
-  searchPlaceholder: '搜索模型…',
-  emptyText: '点「获取」从服务商拉取模型列表',
-  getItems: () => modelOptions.map(m => ({ id: m.id, label: m.id, sub: m.owner || '' })),
-  getSelected: () => $('llmModel').value.trim(),
-  onSelect: it => {
-    $('llmModel').value = it.id;
-    toast('已选择 ' + it.id);
-  },
-  onTrigger: (picker) => { fetchModels(picker); return false; }
-});
+function initPickers(){
+  makePicker({
+    trigger: $('mcpClientTrigger'), menu: $('mcpClientMenu'),
+    getItems: () => MCP_CLIENTS.map(c => ({ id: c.id, label: c.name })),
+    getSelected: () => $('mcpClient').value,
+    onSelect: it => { $('mcpClient').value = it.id; syncMcpPicker(); renderMcpSnippet(); }
+  });
+  makePicker({
+    trigger: $('llmBaseTrigger'), menu: $('llmBaseMenu'),
+    getItems: () => LLM_BASE_PRESETS.map((p, i) => ({ id: String(i), label: p.name, group: p.group, sub: p.group + ' · ' + protocolLabel(p.protocol) })),
+    getSelected: () => null,
+    onSelect: it => {
+      const p = LLM_BASE_PRESETS[+it.id];
+      if (!p) return;
+      $('llmBaseUrl').value = p.url;
+      llmProtocol = p.protocol;
+      syncProtocolLabel();
+      setDirty(true);
+      toast('已填入 ' + p.name);
+    }
+  });
+  makePicker({
+    trigger: $('llmProtocolTrigger'), menu: $('llmProtocolMenu'),
+    getItems: () => LLM_PROTOCOLS.map(p => ({ id: p.id, label: p.label, sub: p.sub })),
+    getSelected: () => llmProtocol,
+    onSelect: it => { llmProtocol = it.id; syncProtocolLabel(); setDirty(true); }
+  });
+  makePicker({
+    trigger: $('llmTempTrigger'), menu: $('llmTempMenu'),
+    getItems: () => LLM_TEMP_PRESETS.map((t, i) => ({ id: String(i), label: t.label, sub: t.sub })),
+    getSelected: () => {
+      const cur = $('llmTemperature').value.trim();
+      const idx = LLM_TEMP_PRESETS.findIndex(t => t.value === cur);
+      return idx >= 0 ? String(idx) : null;
+    },
+    onSelect: it => {
+      const t = LLM_TEMP_PRESETS[+it.id];
+      if (t) { $('llmTemperature').value = t.value; setDirty(true); }
+    }
+  });
+  makePicker({
+    trigger: $('llmModelTrigger'), menu: $('llmModelMenu'),
+    search: true, searchPlaceholder: '搜索模型…', emptyText: '点「获取」从服务商拉取模型列表',
+    getItems: () => modelOptions.map(m => ({ id: m.id, label: m.id, sub: m.owner || '' })),
+    getSelected: () => $('llmModel').value.trim(),
+    onSelect: it => { $('llmModel').value = it.id; setDirty(true); toast('已选择 ' + it.id); },
+    onTrigger: (picker) => { fetchModels(picker); return false; }
+  });
+}
 
+/* ── 加载、状态、保存、审计 ── */
 async function load(){
   if (KSU_MODE) await detectLanIp();
-  // 先拿状态：服务器模式的 MCP 端点要由 status 提供，配置填完才有地址可拼
   await refresh(true);
   try {
     const cfg = await api.readConfig();
-    if (cfg) { fill(cfg); out('配置已加载'); }
+    if (cfg) { fill(cfg); }
     else out('尚未生成配置，保存时会创建');
   } catch(e){
     if (e.unauthorized) { showLogin(); return; }
@@ -1046,10 +1509,11 @@ async function refresh(silent){
     const st = await api.status();
     $('deviceTime').textContent = (st.label || '时间') + ' ' + (st.now || '—');
     $('statusDot').className = 'dot' + (st.on ? ' on' : '');
+    $('sideDot').className = 'dot' + (st.on ? ' on' : '');
     $('statusText').textContent = st.on ? ('运行中 · pid ' + (st.pid || '—')) : '未运行';
+    $('sideStatus').textContent = st.on ? '运行中' : '未运行';
     if (st.configPath && $('pathHint')) $('pathHint').textContent = st.configPath;
     if (st.auditPath && $('auditHint')) $('auditHint').textContent = st.auditPath;
-    if (st.logs && String(st.logs).trim()) out(st.logs);
     if (!KSU_MODE) syncMcpEndpoint();
     if (!silent) toast(st.on ? '状态已刷新' : '服务未运行', st.on);
   } catch(e){
@@ -1069,12 +1533,10 @@ async function save(){
     const json = JSON.stringify(collect(), null, 2);
     await api.saveConfig(json);
     RAW_CONFIG = JSON.parse(json);
-    out('已保存，服务正在重启…');
+    setDirty(false);
     toast('已保存，服务重启中…');
-    // 保存后轮询到服务真的在跑再报结果：只刷一次容易看到「未运行」，
-    // 用户会误以为按钮没生效（KSU 走 action.sh 最多等 10 秒，服务器由 systemd 拉起）。
-    let on = false;
     const tries = KSU_MODE ? 10 : 6;
+    let on = false;
     for (let i = 0; i < tries; i++){
       await new Promise(r => setTimeout(r, KSU_MODE ? 1200 : 800));
       const st = await api.status().catch(() => null);
@@ -1082,16 +1544,15 @@ async function save(){
     }
     await refresh(true);
     if (on) {
-      out('已保存，服务已重启');
       toast('已保存，服务已重启');
     } else {
-      out('已保存，但服务没有起来（详见「日志」）。也可以到 KernelSU 管理器里执行本模块 Action。');
+      out('已保存，但服务没有起来（详见运行日志）。也可在 KernelSU 管理器执行模块 Action。');
       toast('已保存，但服务未启动', false);
     }
   } catch(e){
     if (e.unauthorized) showLogin();
-    out('保存失败：' + e.message);
     toast('保存失败：' + e.message, false);
+    out('保存失败：' + e.message);
   } finally {
     btn.disabled = false;
     btn.textContent = label;
@@ -1101,49 +1562,146 @@ async function save(){
 async function showLogs(){
   try {
     out(await api.logs() || '暂无日志');
-    toast('日志已加载');
+    toast('运行日志已加载');
   } catch(e){
     if (e.unauthorized) return showLogin();
-    out('读取日志失败：' + e.message);
-    toast('读取日志失败', false);
+    toast('读取日志失败：' + e.message, false);
   }
 }
 
+let auditRawCache = '';
+const DEC_CN = {
+  direct_read:'只读', pending_created:'待确认', user_approved:'已执行', user_rejected:'已取消',
+  duplicate_rejected:'防重放', expired:'已过期', denied_policy:'已拦截', denied_scope:'权限不足'
+};
 async function showAudit(){
   try {
-    out(await api.audit() || '暂无审计记录');
+    auditRawCache = (await api.audit()) || '';
+    $('out').style.display = 'none';
+    renderAuditList($('auditFilterKw').value || '');
     toast('审计已加载');
   } catch(e){
     if (e.unauthorized) return showLogin();
-    out('读取审计失败：' + e.message);
-    toast('读取审计失败', false);
+    toast('读取审计失败：' + e.message, false);
   }
 }
+
+function renderAuditList(kw){
+  const items = [];
+  String(auditRawCache).split('\n').forEach(line => {
+    const t = line.trim();
+    if (!t.startsWith('{')) return;
+    try { items.push(JSON.parse(t)); } catch(e){}
+  });
+  if (!items.length) {
+    $('auditTableWrap').innerHTML = '';
+    $('auditFilterRow').style.display = 'none';
+    out(auditRawCache.trim() || '暂无审计记录');
+    return;
+  }
+  const q = kw.trim().toLowerCase();
+  const rows = items.filter(it => {
+    if (!q) return true;
+    return mustJSONStr(it).toLowerCase().indexOf(q) >= 0;
+  }).reverse();
+  $('auditFilterRow').style.display = '';
+  $('out').style.display = 'none';
+  const badgeCls = d => (d === 'user_approved' ? 'ok-b' : (d === 'pending_created' ? 'warn-b' : (d === 'denied_scope' || d === 'denied_policy' ? 'err-b' : '')));
+  let html = '<div class="table-wrap"><table class="audit"><thead><tr><th>时间</th><th>渠道</th><th>工具/路径</th><th>决策</th></tr></thead><tbody>';
+  if (!rows.length) html += '<tr><td colspan="4" class="text-muted" style="text-align:center">无匹配记录</td></tr>';
+  rows.slice(0, 100).forEach(it => {
+    const ts = String(it.ts || '').slice(11, 19) || '—';
+    const ch = String(it.channel || 'app');
+    const toolPath = escHtml((it.toolName || '') + (it.path ? (' ' + it.path) : '')) || escHtml(it.kind || '—');
+    const dec = String(it.decision || it.kind || '—');
+    html += '<tr><td class="text-muted">' + escHtml(ts) + '</td>' +
+      '<td><span class="badge ch-' + escHtml(ch) + '">' + escHtml(ch.toUpperCase()) + '</span></td>' +
+      '<td>' + toolPath + '</td>' +
+      '<td><span class="badge ' + badgeCls(dec) + '">' + escHtml(DEC_CN[dec] || dec) + '</span></td></tr>';
+  });
+  html += '</tbody></table></div>';
+  $('auditTableWrap').innerHTML = html;
+}
+function mustJSONStr(v){ try { return JSON.stringify(v); } catch(e){ return ''; } }
+
+/* ── 初始化与事件绑定 ── */
+initNav();
+initMcpClients();
+initPickers();
+renderScopePicker();
 
 $('listen').addEventListener('input', syncMcpEndpoint);
 $('mcpPath').addEventListener('input', syncMcpEndpoint);
 $('mcpCopy').addEventListener('click', copyEndpoint);
 $('mcpClient').addEventListener('change', () => { syncMcpPicker(); renderMcpSnippet(); });
-// 点空白处 / 切后台 / 转屏时收起所有自绘菜单，避免挂在页面上
-document.addEventListener('click', () => closeAllPickers());
-window.addEventListener('resize', () => closeAllPickers());
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllPickers(); });
 $('mcpCopyClient').addEventListener('click', copySnippet);
 $('authToken').addEventListener('input', renderMcpSnippet);
 $('mcpToken').addEventListener('input', renderMcpSnippet);
+
+$('limitScopesToggle').addEventListener('change', () => {
+  scopeState.limit = $('limitScopesToggle').checked;
+  renderScopePicker();
+  setDirty(true);
+  syncOverviewCards();
+});
+$('btnAddCustom').addEventListener('click', addCustomScope);
+$('customScopeInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter'){ e.preventDefault(); addCustomScope(); }
+});
+$('qlSecretEye').addEventListener('click', () => {
+  const i = $('qlClientSecret');
+  i.type = i.type === 'password' ? 'text' : 'password';
+  $('qlSecretEye').textContent = i.type === 'text' ? '隐藏' : '显示';
+});
+['qlClientId','qlClientSecret','qlAppName'].forEach(id => $(id).addEventListener('input', syncBindSummary));
+$('qlTestBtn').addEventListener('click', testQingLongConn);
+['qlClientId','qlClientSecret','qlBaseUrl'].forEach(id => $(id).addEventListener('input', () => {
+  if ($('qlBindPill').textContent !== '待绑定') $('qlBindPill').textContent = '已修改待保存';
+}));
+$('qlClientId').addEventListener('input', syncOverviewCards);
+$('qlAppName').addEventListener('input', syncOverviewCards);
+$('limitScopesToggle').addEventListener('change', syncOverviewCards);
+$('qqEnabled').addEventListener('change', syncOverviewCards);
+$('mcpEnabled').addEventListener('change', syncOverviewCards);
+$('quickRestartBtn').addEventListener('click', async () => {
+  try { await api.restart(); toast('重启指令已发送'); } catch(e){ toast('重启失败：' + e.message, false); }
+});
+
+$('mainArea').addEventListener('input', (e) => {
+  if (e.target && e.target.id && e.target.id !== 'loginToken' && e.target.id !== 'auditFilterKw') setDirty(true);
+});
+$('mainArea').addEventListener('change', (e) => {
+  if (e.target && e.target.id !== 'loginToken') setDirty(true);
+});
+
 $('save').addEventListener('click', save);
+$('discard').addEventListener('click', async () => {
+  try {
+    const cfg = await api.readConfig();
+    if (cfg) fill(cfg);
+    toast('已还原为已保存配置');
+  } catch(e){
+    toast('还原失败：' + e.message, false);
+  }
+});
 $('refresh').addEventListener('click', async () => {
   const btn = $('refresh');
   if (btn.disabled) return;
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '刷新中…';
-  await refresh();
-  btn.disabled = false;
-  btn.textContent = label;
+  btn.disabled = true; btn.textContent = '刷新中…';
+  await refresh(false);
+  btn.disabled = false; btn.textContent = '刷新状态';
 });
-$('logs').addEventListener('click', showLogs);
+$('logs').addEventListener('click', () => { $('out').style.display = ''; showLogs(); });
 $('audit').addEventListener('click', showAudit);
+$('auditFilterKw').addEventListener('input', (e) => renderAuditList(e.target.value));
+$('auditClearFilter').addEventListener('click', () => {
+  $('auditFilterKw').value = '';
+  out(auditRawCache.trim() || '暂无审计记录');
+});
+
+document.addEventListener('click', () => closeAllPickers());
+window.addEventListener('resize', () => closeAllPickers());
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllPickers(); });
 
 $('loginBtn').addEventListener('click', async () => {
   const t = $('loginToken').value.trim();
@@ -1159,21 +1717,15 @@ $('loginBtn').addEventListener('click', async () => {
     toast('令牌不正确', false);
   }
 });
-$('loginToken').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') $('loginBtn').click();
-});
+$('loginToken').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loginBtn').click(); });
 
 $('modeBadge').textContent = KSU_MODE ? 'KernelSU 模块' : '服务器模式';
+$('sideMode').textContent = KSU_MODE ? 'KernelSU 模块 · :18790' : '服务器模式';
 if (!KSU_MODE) {
   $('deviceTime').textContent = '服务端时间 —';
-  // 同一份页面在服务器上要讲服务器的话：端口暴露方式、反代、publicUrl 都和手机不同
-  $('listenHint').innerHTML = '建议只监听 <code>127.0.0.1</code>，由 Nginx / Caddy 反代并加 HTTPS；' +
-    '改成 <code>0.0.0.0</code> 时必须先配置访问令牌，否则管理 API 只接受本机。';
-  $('mcpHint').innerHTML = '这段配置可直接粘给客户端。地址按 <code>webui.publicUrl</code> 或当前访问域名推导，' +
-    '走反向代理时请在 config.json 里填 publicUrl，否则端口容易猜错。' +
-    '片段已自动带上认证头（优先「独立令牌」，为空用上方「访问令牌」），含令牌请注意不要外发。';
+  $('listenHint').textContent = '建议配合反向代理与 HTTPS 使用；监听 0.0.0.0 必须配置访问令牌。';
 }
-initMcpClients();
+goPage('overview');
 load();
 </script>
 </body>

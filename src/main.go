@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata" // 内嵌时区库：Android 的 zoneinfo 路径不被 Go 默认识别
@@ -32,10 +34,18 @@ func main() {
 	listModels := flag.Bool("list-models", false, "拉取模型列表（JSON 输出）后退出")
 	modelBase := flag.String("base-url", "", "配合 -list-models：模型服务 Base URL")
 	modelProtocol := flag.String("protocol", "", "配合 -list-models：openai_chat / openai_responses / anthropic")
+	printConfigSafe := flag.Bool("print-config-safe", false, "输出脱敏后的配置 JSON（不回显 clientSecret 明文）后退出")
+	patchOpenAPI := flag.Bool("patch-openapi", false, "从 stdin 读取 JSON 补丁更新 OpenAPI 应用绑定配置（0600）后退出")
 	flag.Parse()
 
 	if *listModels {
 		os.Exit(runListModels(*modelBase, *modelProtocol))
+	}
+	if *printConfigSafe {
+		os.Exit(runPrintConfigSafe(*configPath))
+	}
+	if *patchOpenAPI {
+		os.Exit(runPatchOpenAPIStdin(*configPath))
 	}
 
 	effectiveLog := strings.TrimSpace(*logPath)
@@ -54,6 +64,7 @@ func main() {
 	}
 	initResolver(cfg.DNS)
 	agent := newAgent(cfg, *auditPath)
+	agent.cfgPath = *configPath
 
 	if cfg.QQBot.Enabled && cfg.QQBot.AppID != "" && cfg.QQBot.AppSecret != "" {
 		go newQQBot(cfg.QQBot, agent).Run(context.Background())
@@ -70,6 +81,9 @@ func main() {
 	})
 	mux.HandleFunc("/v1/agent/message", agent.handleMessageHTTP)
 	mux.HandleFunc("/v1/agent/confirm", agent.handleConfirmHTTP)
+	mux.HandleFunc("/v1/agent/audit", agent.handleAuditHTTP)
+	mux.HandleFunc("/v1/agent/config", agent.handleAgentConfigHTTP)
+	mux.HandleFunc("/v1/agent/openapi/binding", agent.handleOpenAPIBindingHTTP)
 	mcpPath := ""
 	if cfg.MCP.IsEnabled() {
 		mcpPath = cfg.MCP.NormalizePath()
@@ -228,9 +242,11 @@ func (a *Agent) handleMessageHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Text      string `json:"text"`
-		SessionID string `json:"sessionId"`
-		UseSkill  *bool  `json:"useSkill,omitempty"`
+		Text      string   `json:"text"`
+		SessionID any      `json:"sessionId"`
+		UseSkill  *bool    `json:"useSkill,omitempty"`
+		Scopes    []string `json:"scopes,omitempty"`
+		Channel   string   `json:"channel,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是合法 JSON"})
@@ -240,13 +256,27 @@ func (a *Agent) handleMessageHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "text 不能为空"})
 		return
 	}
-	sessionID := req.SessionID
-	if sessionID == "" {
-		sessionID = "default"
+	// sessionId 类型容错：null/空串按新会话处理并在响应顶层返回新 sessionId；数字等标量转字符串
+	reqSID := ""
+	if req.SessionID != nil {
+		reqSID = strings.TrimSpace(str(req.SessionID))
+		if s, ok := req.SessionID.(map[string]any); ok {
+			_ = s
+			reqSID = ""
+		}
 	}
-	events := a.HandleMessage(sessionID, req.Text, req.UseSkill)
+	channel := req.Channel
+	if strings.TrimSpace(channel) == "" {
+		channel = r.Header.Get("X-Agent-Channel")
+	}
+	channel = normalizeChannel(channel)
+
+	respSID, events := a.HandleMessageWithChannel(channel, reqSID, req.Text, req.UseSkill, req.Scopes)
+	if events == nil {
+		events = []Event{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sessionId": sessionID,
+		"sessionId": respSID,
 		"events":    events,
 	})
 }
@@ -257,23 +287,217 @@ func (a *Agent) handleConfirmHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action    PendingAction `json:"action"`
-		Approved  bool          `json:"approved"`
-		SessionID string        `json:"sessionId"`
+		Action    map[string]any `json:"action"`
+		Approved  bool           `json:"approved"`
+		SessionID any            `json:"sessionId"`
+		Scopes    []string       `json:"scopes,omitempty"`
+		Channel   string         `json:"channel,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是合法 JSON"})
 		return
 	}
-	sessionID := req.SessionID
-	if sessionID == "" {
-		sessionID = "default"
+	// 极重要防篡改：只取 action.id 作为索引，其余 toolName/arguments/summary 一律忽略！
+	actionID := ""
+	if req.Action != nil {
+		actionID = strings.TrimSpace(str(req.Action["id"]))
 	}
-	events := a.HandleConfirm(sessionID, req.Action, req.Approved)
+	reqSID := ""
+	if req.SessionID != nil {
+		if _, isObj := req.SessionID.(map[string]any); !isObj {
+			reqSID = strings.TrimSpace(str(req.SessionID))
+		}
+	}
+	channel := req.Channel
+	if strings.TrimSpace(channel) == "" {
+		channel = r.Header.Get("X-Agent-Channel")
+	}
+	channel = normalizeChannel(channel)
+
+	respSID, ev := a.ConfirmInChannel(channel, reqSID, PendingAction{ID: actionID}, req.Approved)
+	// 契约硬要求：events 数组长度严格为 1，元素 type 为 message 或 error 且 text 非空
+	if ev.Type != eventError {
+		ev.Type = eventMessage
+	}
+	if strings.TrimSpace(ev.Text) == "" {
+		ev.Text = "请求已处理（未返回详细文本）。"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sessionId": sessionID,
-		"events":    events,
+		"sessionId": respSID,
+		"events":    []Event{ev},
 	})
+}
+
+// handleAuditHTTP 只读审计查询：GET /v1/agent/audit?limit=50&date=YYYY-MM-DD。
+// 复用主服务 withAuth：配了 authToken 强制 Bearer；未配时仅本机回环可访问，绝不无鉴权暴露给局域网。
+func (a *Agent) handleAuditHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "only GET"})
+		return
+	}
+	limit := 50
+	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			limit = n
+		}
+	}
+	date := strings.TrimSpace(r.URL.Query().Get("date"))
+	records, err := readAuditRecords(filepath.Dir(a.auditPath), date, limit)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "查询失败：日期格式需为 YYYY-MM-DD 或目录不可读"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"dir":     filepath.Dir(a.auditPath),
+		"date":    date,
+		"count":   len(records),
+		"records": records,
+	})
+}
+
+func (a *Agent) handleAgentConfigHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "only GET"})
+		return
+	}
+	raw, err := readRawConfigMap(a.cfgPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "读取配置失败：" + err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, configMapForRead(raw))
+}
+
+// handleOpenAPIBindingHTTP OpenAPI 应用绑定的本地管理接口（走主服务 withAuth 鉴权）：
+// GET 查询绑定状态（脱敏，不回显 clientSecret）；PUT/POST 绑定或更新并热生效。
+func (a *Agent) handleOpenAPIBindingHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		raw, err := readRawConfigMap(a.cfgPath)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		safe := configMapForRead(raw)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "qinglong": safe["qinglong"],
+			"configPath": a.cfgPath,
+		})
+	case http.MethodPut, http.MethodPost:
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxAdminBody))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取请求体失败"})
+			return
+		}
+		if err := applyOpenAPIPatch(a, body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		raw, _ := readRawConfigMap(a.cfgPath)
+		safe := configMapForRead(raw)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": true, "restarted": false, "qinglong": safe["qinglong"]})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "only GET/PUT"})
+	}
+}
+
+func readRawConfigMap(cfgPath string) (map[string]any, error) {
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]any{}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// applyOpenAPIPatch 校验并合并 OpenAPI 绑定补丁，持久化 0600 并热更新运行中的 Agent（无需重启进程）。
+func applyOpenAPIPatch(a *Agent, patchBytes []byte) error {
+	patch := map[string]any{}
+	if err := json.Unmarshal(patchBytes, &patch); err != nil {
+		return fmt.Errorf("请求体不是合法 JSON 对象")
+	}
+	// 支持包在 qinglong 里或直接平铺两种写法
+	if sub, ok := patch["qinglong"].(map[string]any); ok {
+		patch = sub
+	}
+	base, err := readRawConfigMap(a.cfgPath)
+	if err != nil {
+		return fmt.Errorf("读取现有配置失败：%w", err)
+	}
+	bql, _ := base["qinglong"].(map[string]any)
+	if bql == nil {
+		bql = map[string]any{}
+	}
+	mergedQL := deepCopyMap(bql)
+	for k, v := range patch {
+		mergedQL[k] = v
+	}
+	// panelBaseUrl 优先，同步写回 baseUrl 兼容旧读取方
+	if pb, ok := mergedQL["panelBaseUrl"].(string); ok && strings.TrimSpace(pb) != "" {
+		pb = strings.TrimRight(strings.TrimSpace(pb), "/")
+		mergedQL["baseUrl"] = pb
+		mergedQL["panelBaseUrl"] = pb
+	} else if bu, ok := mergedQL["baseUrl"].(string); ok && strings.TrimSpace(bu) != "" {
+		mergedQL["baseUrl"] = strings.TrimRight(strings.TrimSpace(bu), "/")
+	}
+	// clientSecret 留空或掩码则保留磁盘原值
+	if isMaskedSecret(str(mergedQL["clientSecret"])) {
+		mergedQL["clientSecret"] = str(bql["clientSecret"])
+	}
+	delete(mergedQL, "clientSecretConfigured")
+	base["qinglong"] = mergedQL
+	if err := saveConfigAtomic(a.cfgPath, base); err != nil {
+		return fmt.Errorf("保存配置失败：%w", err)
+	}
+	_ = os.Chmod(a.cfgPath, 0o600)
+
+	// 解析完整 Config 热更新（保留其它配置段原值）
+	fresh, err := loadConfig(a.cfgPath)
+	if err != nil {
+		return fmt.Errorf("配置已写入但解析失败（重启后生效）：%w", err)
+	}
+	a.cfg = fresh
+	a.ql.UpdateConfig(fresh.QingLong)
+	if a.audit != nil {
+		a.audit.SetKnownSecrets(collectKnownSecrets(fresh))
+	}
+	return nil
+}
+
+func runPrintConfigSafe(configPath string) int {
+	m, err := readRawConfigMap(configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "读取配置失败：%v\n", err)
+		return 1
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(configMapForRead(m))
+	return 0
+}
+
+func runPatchOpenAPIStdin(configPath string) int {
+	data, err := io.ReadAll(io.LimitReader(os.Stdin, maxAdminBody))
+	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		fmt.Fprintln(os.Stderr, "stdin 需要 JSON 补丁")
+		return 1
+	}
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加载配置失败：%v\n", err)
+		return 1
+	}
+	agent := &Agent{cfg: cfg, ql: newQLClient(cfg.QingLong), cfgPath: configPath}
+	if err := applyOpenAPIPatch(agent, data); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	fmt.Println("OK")
+	return 0
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

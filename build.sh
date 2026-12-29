@@ -14,7 +14,7 @@ ZIP="$OUT_DIR/apk_output/ksu_agent_core_v${VERSION}.zip"
 
 LDFLAGS="-s -w -X main.serviceVersion=$VERSION"
 ZIP_EXCLUDES=("src/*" "dist/*" "deploy/*" "tools/*" "*.zip" "build.sh" "pack.py" \
-  "bin/.gitkeep" "Dockerfile" "docker-compose.yml" ".gitignore" ".github/*")
+  "bin/.gitkeep" "Dockerfile" "docker-compose.yml" ".gitignore" ".github/*" ".workbuddy/*")
 
 mkdir -p "$DIST" "$OUT_DIR/apk_output"
 

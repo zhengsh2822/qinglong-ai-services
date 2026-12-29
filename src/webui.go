@@ -60,6 +60,7 @@ func (s *webUIServer) handler() http.Handler {
 	mux.HandleFunc("/api/logs", s.auth(s.handleLogs))
 	mux.HandleFunc("/api/audit", s.auth(s.handleAudit))
 	mux.HandleFunc("/api/restart", s.auth(s.handleRestart))
+	mux.HandleFunc("/api/qinglong/test", s.auth(s.handleQingLongTest))
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
 }
@@ -149,8 +150,11 @@ func (s *webUIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"mcp": map[string]any{
 			"enabled": mcpEnabled, "path": mcpPath, "endpoint": endpoint,
 		},
-		"qqbot":    map[string]any{"enabled": cfg.QQBot.Enabled && cfg.QQBot.AppID != ""},
-		"qinglong": map[string]any{"baseUrl": cfg.QingLong.BaseURL},
+		"qqbot": map[string]any{"enabled": cfg.QQBot.Enabled && cfg.QQBot.AppID != ""},
+		"qinglong": map[string]any{
+			"baseUrl":      cfg.QingLong.EffectiveBaseURL(),
+			"openapiBound": cfg.QingLong.HasAppCredential(),
+		},
 		"paths": map[string]any{
 			"config": s.cfgPath, "log": s.logPath, "audit": s.auditPath,
 		},
@@ -254,14 +258,13 @@ func (s *webUIServer) handleLLMModels(w http.ResponseWriter, r *http.Request) {
 func (s *webUIServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		data, err := os.ReadFile(s.cfgPath)
+		raw, err := readRawConfigMap(s.cfgPath)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "读取配置失败：" + err.Error()})
 			return
 		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(data)
+		// 绝不回显明文 clientSecret（仅返回 ****尾4位 与是否已配置）
+		writeJSON(w, http.StatusOK, configMapForRead(raw))
 	case http.MethodPut, http.MethodPost:
 		s.updateConfig(w, r)
 	default:
@@ -285,8 +288,8 @@ func (s *webUIServer) updateConfig(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(old, &base)
 	}
 	merged := mergeConfigMap(base, patch)
-	// 页面不编辑的字段（skill / dns / protocol…）靠合并保留，不会被整文件覆盖掉。
-	// 但 webui 段必须留在服务端：页面即使没提交，也不能因为合并范围漏掉它。
+	// 页面不编辑的字段靠合并保留；clientSecret 若为掩码则还原磁盘原值，避免保存后密钥被覆盖成 ****
+	preserveSecretFields(base, merged)
 	out, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "序列化失败：" + err.Error()})
@@ -460,4 +463,63 @@ func webuiHint(listen string) string {
 		host = "127.0.0.1"
 	}
 	return "http://" + net.JoinHostPort(host, port)
+}
+
+// handleQingLongTest 测试 OpenAPI 应用绑定连通性（POST /api/qinglong/test，需管理鉴权）。
+// clientSecret 为空或掩码 **** 时自动使用磁盘已保存的原 secret；绝不回显 token 或 secret 明文。
+func (s *webUIServer) handleQingLongTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "only POST"})
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	var req struct {
+		BaseURL      string `json:"baseUrl"`
+		ClientID     string `json:"clientId"`
+		ClientSecret string `json:"clientSecret"`
+	}
+	if len(strings.TrimSpace(string(body))) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是合法 JSON"})
+			return
+		}
+	}
+	// 空字段或掩码回落到磁盘已保存配置
+	if disk, err := readRawConfigMap(s.cfgPath); err == nil {
+		if ql, ok := disk["qinglong"].(map[string]any); ok {
+			if strings.TrimSpace(req.BaseURL) == "" {
+				req.BaseURL = firstNonEmpty(str(ql["baseUrl"]), "http://127.0.0.1:5700")
+			}
+			if strings.TrimSpace(req.ClientID) == "" {
+				req.ClientID = str(ql["clientId"])
+			}
+			if isMaskedSecret(req.ClientSecret) {
+				req.ClientSecret = str(ql["clientSecret"])
+			}
+		}
+	}
+	if strings.TrimSpace(req.BaseURL) == "" || strings.TrimSpace(req.ClientID) == "" || strings.TrimSpace(req.ClientSecret) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请先完整填写面板地址、Client ID 和 Client Secret"})
+		return
+	}
+	qcfg := QingLongConfig{
+		BaseURL:  strings.TrimRight(strings.TrimSpace(req.BaseURL), "/"),
+		ClientID: strings.TrimSpace(req.ClientID), ClientSecret: req.ClientSecret,
+	}
+	cli := &QLClient{http: &http.Client{Timeout: 15 * time.Second}}
+	if _, err := cli.exchangeToken(qcfg); err != nil {
+		msg := redactText(err.Error(), req.ClientSecret)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "连接失败：" + msg})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "连接成功，应用 token 获取正常"})
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }

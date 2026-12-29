@@ -183,3 +183,58 @@ func TestHandleLLMModelsFallbackToSavedConfig(t *testing.T) {
 		t.Fatalf("GET 应 405，got %d", rec.Code)
 	}
 }
+
+func TestWebUIQingLongTest(t *testing.T) {
+	const sec = "top_secret_client_value_998877"
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/open/auth/token" &&
+			r.URL.Query().Get("client_id") == "cid_1" &&
+			r.URL.Query().Get("client_secret") == sec {
+			_, _ = w.Write([]byte(`{"code":200,"data":{"token":"real_app_token_never_echo"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":401,"message":"invalid client"}`))
+	}))
+	defer panel.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	_ = os.WriteFile(cfgPath, []byte(`{"qinglong":{"baseUrl":"`+panel.URL+`","clientId":"cid_1","clientSecret":"`+sec+`"}}`), 0o600)
+	cfg := &Config{AuthToken: "adm_tok"}
+	cfg.WebUI.Token = ""
+	srv := newWebUIServer(cfg, cfgPath, "", "", "", "test")
+	h := srv.handler()
+
+	// 1) 传掩码 secret → 应回落磁盘原值并成功，且响应不含 token/secret 明文
+	req := httptest.NewRequest(http.MethodPost, "/api/qinglong/test", strings.NewReader(`{"clientSecret":"****9877"}`))
+	req.Header.Set("Authorization", "Bearer adm_tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("掩码测试应成功：code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "real_app_token_never_echo") || strings.Contains(rec.Body.String(), sec) {
+		t.Fatalf("测试接口泄露了敏感信息：%s", rec.Body.String())
+	}
+
+	// 2) 传错误 secret → 400 且不含 secret 明文
+	req2 := httptest.NewRequest(http.MethodPost, "/api/qinglong/test", strings.NewReader(`{"clientId":"cid_1","clientSecret":"wrong_secret_value_123"}`))
+	req2.Header.Set("Authorization", "Bearer adm_tok")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadGateway {
+		t.Fatalf("错误 secret 应 502/失败，got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if strings.Contains(rec2.Body.String(), "wrong_secret_value_123") || strings.Contains(rec2.Body.String(), sec) {
+		t.Fatalf("错误响应泄露了 secret：%s", rec2.Body.String())
+	}
+
+	// 3) 未带管理 token → 401
+	req3 := httptest.NewRequest(http.MethodPost, "/api/qinglong/test", nil)
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusUnauthorized {
+		t.Fatalf("未鉴权应 401，got %d", rec3.Code)
+	}
+}

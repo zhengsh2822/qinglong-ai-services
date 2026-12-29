@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // MCP Server：把青龙工具按 Model Context Protocol 暴露出去，
@@ -82,7 +85,7 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		result = map[string]any{"tools": mcpToolDefs()}
 	case "tools/call":
-		result = h.mcpToolCall(req.Params)
+		result = h.mcpToolCall(req.Params, r)
 	case "resources/list":
 		result = map[string]any{"resources": []any{}}
 	case "resources/templates/list":
@@ -121,27 +124,7 @@ func mcpInitialize(params json.RawMessage) map[string]any {
 	}
 }
 
-func (h *MCPHandler) mcpToolCall(params json.RawMessage) any {
-	var p struct {
-		Name      string         `json:"name"`
-		Arguments map[string]any `json:"arguments"`
-	}
-	_ = json.Unmarshal(params, &p)
-	if p.Arguments == nil {
-		p.Arguments = map[string]any{}
-	}
-	if h.agent == nil || h.agent.ql == nil {
-		return map[string]any{
-			"content": []any{map[string]any{"type": "text", "text": "服务未就绪"}},
-			"isError": true,
-		}
-	}
-	text, err := h.agent.ql.executeTool(p.Name, p.Arguments)
-	isErr := false
-	if err != nil {
-		text = "执行失败：" + err.Error()
-		isErr = true
-	}
+func mcpTextResult(text string, isErr bool) map[string]any {
 	res := map[string]any{
 		"content": []any{map[string]any{"type": "text", "text": text}},
 	}
@@ -151,10 +134,110 @@ func (h *MCPHandler) mcpToolCall(params json.RawMessage) any {
 	return res
 }
 
-// mcpToolDefs 把 Agent 的工具定义映射为 MCP 的 inputSchema 格式。
+// mcpToolCall MCP 工具调用入口：与 App 渠道走同一套预检、确认状态机、幂等消费与审计。
+// 写工具默认绝不直接执行：先创建服务端冻结 pending，返回编号与说明，经 confirm_action 确认后才执行。
+func (h *MCPHandler) mcpToolCall(params json.RawMessage, r *http.Request) any {
+	var p struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	_ = json.Unmarshal(params, &p)
+	if p.Arguments == nil {
+		p.Arguments = map[string]any{}
+	}
+	if h.agent == nil || h.agent.ql == nil {
+		return mcpTextResult("服务未就绪", true)
+	}
+
+	channel := "mcp"
+	if r != nil {
+		if ch := r.Header.Get("X-Agent-Channel"); strings.TrimSpace(ch) != "" {
+			channel = normalizeChannel(ch)
+		}
+	}
+	sessionID := ""
+	if r != nil {
+		sessionID = strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	}
+	if sessionID == "" {
+		sessionID = "mcp-default"
+	}
+	sessionKey := channel + ":" + sessionID
+
+	// 1) MCP 专用确认工具：与 /v1/agent/confirm 完全同一执行路径
+	if p.Name == "confirm_action" {
+		actionID := strings.TrimSpace(str(p.Arguments["actionId"]))
+		if actionID == "" {
+			actionID = strings.TrimSpace(str(p.Arguments["id"]))
+		}
+		if actionID == "" {
+			return mcpTextResult("缺少必填参数 actionId", true)
+		}
+		approved := true
+		if v, ok := p.Arguments["approved"]; ok {
+			approved = truthyBool(v)
+		}
+		_, ev := h.agent.ConfirmInChannel(channel, sessionID, PendingAction{ID: actionID}, approved)
+		return mcpTextResult(ev.Text, ev.Type == eventError)
+	}
+	if p.Name == "list_pending" {
+		items := h.agent.pending.listPending(20)
+		if len(items) == 0 {
+			return mcpTextResult("当前没有待确认的操作。", false)
+		}
+		var b strings.Builder
+		b.WriteString("当前待确认操作（均未执行）：\n")
+		for i, it := range items {
+			fmt.Fprintf(&b, "%d. actionId=%s（编号 %s）\n   %s\n   过期时间：%s\n",
+				i+1, it.ID, it.Code, it.Summary, time.UnixMilli(it.ExpiresAt).Format("15:04:05"))
+		}
+		return mcpTextResult(b.String(), false)
+	}
+
+	// 2) 业务工具：本地预检（含 scopes 收窄、黑名单、白名单、必填字段、未绑定硬拒）
+	if preErr, _ := h.agent.precheckToolCall(parsedCall{ID: "mcp", Name: p.Name, Arguments: p.Arguments}, nil); preErr != nil {
+		h.agent.logToolAudit(channel, sessionID, "", p.Name, p.Arguments, "denied_policy", 0, 0, false, preErr.Error())
+		return mcpTextResult("本地校验未通过（未执行任何面板请求）："+preErr.Error(), true)
+	}
+
+	// 3) 写操作：默认必须确认
+	if requiresConfirmationCall(parsedCall{Name: p.Name, Arguments: p.Arguments}) {
+		m, cp, _, _, _ := extractOpenMeta(parsedCall{Name: p.Name, Arguments: p.Arguments})
+		if !h.agent.cfg.QingLong.AutoApproveAllowed(channel, p.Name, cp, m) {
+			publicArgs, execArgs, summary := h.agent.prepareAction(p.Name, p.Arguments)
+			ttl := h.agent.cfg.QingLong.ConfirmTTL()
+			rec, _, _ := h.agent.pending.createOrReuseItem(ttl, channel, sessionKey, sessionID, p.Name, publicArgs, execArgs, summary)
+			h.agent.logToolAudit(channel, sessionID, rec.ID, rec.ToolName, rec.Arguments, "pending_created", 0, 0, true, "MCP 写操作进入待确认："+rec.Summary)
+			msg := fmt.Sprintf("尚未执行（写操作必须经人工确认，MCP 不会自动放行写面板请求）。\n变更摘要：%s\n动作 ID：%s（短编号 %s）\n确认有效期：%d 分钟。\n确认执行请调用工具 confirm_action，参数 {\"actionId\":\"%s\",\"approved\":true}；放弃执行传 approved:false。也可在 App 远程服务对应会话中确认。\n在用户明确确认前，面板数据不会发生任何变化。",
+				rec.Summary, rec.ID, rec.Code, int(ttl/time.Minute), rec.ID)
+			return mcpTextResult(msg, false)
+		}
+	}
+
+	// 4) 只读或显式配置免确认直执：走统一工具执行并写脱敏审计
+	out, qres, err := h.agent.ql.executeTool(p.Name, p.Arguments)
+	decision := "direct_read"
+	if requiresConfirmationCall(parsedCall{Name: p.Name, Arguments: p.Arguments}) {
+		decision = "user_approved"
+	}
+	isErr := false
+	if err != nil {
+		out = toolFailureText(err)
+		isErr = true
+		var qerr *QLError
+		if errors.As(err, &qerr) && qerr.ScopeDenied {
+			decision = "denied_scope"
+		}
+	}
+	httpStatus, bizCode := resultMeta(qres, err)
+	h.agent.logToolAudit(channel, sessionID, "", p.Name, p.Arguments, decision, httpStatus, bizCode, !isErr, out)
+	return mcpTextResult(out, isErr)
+}
+
+// mcpToolDefs 把 Agent 的工具定义映射为 MCP 的 inputSchema 格式，并附加 MCP 专用确认工具。
 func mcpToolDefs() []map[string]any {
 	defs := toolDefs()
-	out := make([]map[string]any, 0, len(defs))
+	out := make([]map[string]any, 0, len(defs)+2)
 	for _, d := range defs {
 		out = append(out, map[string]any{
 			"name":        d.Function.Name,
@@ -166,6 +249,24 @@ func mcpToolDefs() []map[string]any {
 			},
 		})
 	}
+	// 仅对 MCP 客户端暴露的确认工具（绝不加入 LLM toolDefs，防止模型自己调用绕过人工确认）
+	out = append(out, map[string]any{
+		"name":        "confirm_action",
+		"description": "确认或取消一笔处于待确认状态的操作（执行服务端当初冻结的参数，忽略其它参数，一次性消费防重放）。",
+		"inputSchema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"actionId": map[string]any{"type": "string", "description": "待确认动作 ID 或短编号"},
+				"approved": map[string]any{"type": "boolean", "description": "true=批准执行，false=取消"},
+			},
+			"required": []string{"actionId", "approved"},
+		},
+	})
+	out = append(out, map[string]any{
+		"name":        "list_pending",
+		"description": "只读列出当前尚未处理的待确认操作摘要（不会执行它们）。",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}, "required": []string{}},
+	})
 	return out
 }
 
