@@ -581,31 +581,38 @@ var objectIDEndpoints = map[string]bool{
 	"PUT subscriptions": true, "PUT dependencies": true, "PUT crons/views": true,
 }
 
+// objectIDUpdateRequiredFields 直接对照青龙 2.25.0 后端 Joi schema（back/api/*.ts 与 validation/schedule.ts）：
+// 只从原对象补齐「必填」字段，绝不把原对象里的其它可选/状态字段（isDisabled、status、scheduleType 等）塞回 PUT body。
+var objectIDUpdateRequiredFields = map[string][]string{
+	"crons":         {"command", "schedule"},
+	"envs":          {"name", "value"},
+	"apps":          {},
+	"subscriptions": {"type", "url", "alias"},
+	"dependencies":  {"name", "type"},
+}
+
 func (c *QLClient) mergeForUpdate(cleanPath, id string, patch map[string]any) map[string]any {
-	root := strings.Split(cleanPath, "/")[0]
-	merged := map[string]any{}
-	// 按资源精确只从原对象补齐该端点 Joi 认识的必填/核心字段（不把 status/createdAt 等额外字段塞回 PUT 触发 Joi is not allowed）
-	origKeys := map[string][]string{
-		"envs":          {"name", "value", "remarks"},
-		"crons":         {"name", "command", "schedule", "isDisabled"},
-		"apps":          {"name", "scopes"},
-		"subscriptions": {"type", "url", "alias", "scheduleType"},
-		"dependencies":  {"name", "type"},
-	}
-	if orig := c.lookupByID(root, id); orig != nil {
-		keys := origKeys[root]
-		if keys == nil {
-			keys = []string{"name"}
-		}
-		for _, k := range keys {
-			if v, ok := orig[k]; ok {
-				merged[k] = v
-			}
-		}
-	}
-	merged["id"] = toNumber(id)
+	merged := map[string]any{"id": toNumber(id)}
+	// 模型显式传入的字段全部保留（预检已保证均为 Joi 允许字段）
 	for k, v := range patch {
 		merged[k] = v
+	}
+	// 只补齐 Joi 必填且模型未传的字段，值取自当前资源原快照
+	missing := make([]string, 0, 3)
+	for _, k := range objectIDUpdateRequiredFields[cleanPath] {
+		if _, ok := patch[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	if len(missing) > 0 {
+		root := strings.Split(cleanPath, "/")[0]
+		if orig := c.lookupByID(root, id); orig != nil {
+			for _, k := range missing {
+				if v, ok := orig[k]; ok {
+					merged[k] = v
+				}
+			}
+		}
 	}
 	return merged
 }
@@ -656,6 +663,9 @@ func (c *QLClient) callOpenAPI(method, cleanPath string, queryMap, bodyMap map[s
 	var payload any
 	if bodyMap != nil && len(bodyMap) > 0 {
 		payload = deepCopyMap(bodyMap)
+		if method == "POST" && (cleanPath == "crons" || cleanPath == "envs") {
+			delete(payload.(map[string]any), "id")
+		}
 	}
 	if encoded, ok := encodeArrayBodyEndpoint(method, cleanPath, bodyMap); ok {
 		payload = encoded
@@ -834,7 +844,7 @@ func toolDefs() []ToolDef {
 严禁把修改环境变量或定时任务参数写成需要 command 的其它接口或 system/command-run 等命令执行接口（这些接口在黑名单中，调用会被本地拦截）。
 常用端点与 body 格式（body 一律传对象）：
 - 环境变量：POST envs 新增传单个对象 {name:"变量名", value:"变量值字符串", remarks:"可选备注"}（Core 会自动转成青龙 2.25+ 要求的对象数组发送；批量新增多个变量传 {"items":[{"name":"A","value":"v1"},{"name":"B","value":"v2"}]}，value 传字符串不要传数组）；PUT envs 只改 name/value/remarks（必填 id，改备注传 {id, remarks}，改值传 {id, value}，禁止在 PUT envs 传 status/isDisabled）；启用/禁用环境变量改用 PUT envs/enable、PUT envs/disable（body 传 {"ids":[id]}）；删除用 DELETE envs（body 传 {"ids":[id]}）。
-- 定时任务：POST crons（必填 name、command、schedule）；PUT crons（必填 id 加待改字段如 {id, schedule} 或 {id, isDisabled:false}，Core 会自动补齐原 command/name 防止面板报缺少 command，schedule 支持 5 段或 6 段 cron）；运行/停止优先用 run_task/stop_task 工具，也可用 PUT crons/disable、PUT crons/enable 传 {ids:[id]}。
+- 定时任务：POST crons（必填 name、command、schedule）；PUT crons 改主定时用 schedule（传 {id, schedule:"0 21 * * *"}，Core 自动补原 command，禁止传 isDisabled/status）；【附加定时规则】用 extra_schedules 数组（[{"schedule":"0 10 * * *"}]），新增附加规则直接传你要加的那条即可，Core 自动保留原有附加规则合并去重追加，传 [] 清空全部附加规则，不要把附加规则写进主 schedule；启停用 PUT crons/enable、PUT crons/disable（{"ids":[id]}）；运行/停止优先用 run_task/stop_task。
 - 其它批量 ID 端点（subscriptions/run、subscriptions/stop、subscriptions/disable、subscriptions/enable、dependencies/reinstall、dependencies/cancel）同样传对象 {"ids":[1,2]}，Core 会按面板端点自动转换为所需数组格式。
 若只知道变量名/任务名不知道 id，必须先调 list_envs / list_tasks 或 GET envs/crons 查清楚再改，匹配到多个同名时用候选让用户指明。`,
 			makeSchema(map[string]any{

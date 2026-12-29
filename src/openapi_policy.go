@@ -45,6 +45,33 @@ var (
 	paramSegRe = regexp.MustCompile(`^:([A-Za-z0-9_]+)$`)
 )
 
+// openAPIPutAllowedFields 对照青龙 2.25.0 后端 Joi schema（back/api/*.ts 与 validation/schedule.ts）。
+// 预检在弹确认卡前拦截 Joi 白名单外字段（is not allowed），回喂模型当轮纠正。
+var openAPIPutAllowedFields = map[string]map[string]bool{
+	"envs": {
+		"id": true, "value": true, "name": true, "remarks": true, "labels": true,
+	},
+	"crons": {
+		"id": true, "name": true, "command": true, "schedule": true, "labels": true,
+		"sub_id": true, "extra_schedules": true, "task_before": true, "task_after": true,
+		"log_name": true, "skip_if_pending": true, "max_queue_wait": true,
+		"catchup_seconds": true, "allow_multiple_instances": true, "work_dir": true,
+	},
+	"apps": {
+		"id": true, "name": true, "scopes": true,
+	},
+	"subscriptions": {
+		"id": true, "type": true, "schedule": true, "interval_schedule": true, "name": true,
+		"url": true, "whitelist": true, "blacklist": true, "branch": true, "dependences": true,
+		"pull_type": true, "pull_option": true, "schedule_type": true, "extensions": true,
+		"sub_before": true, "sub_after": true, "alias": true, "proxy": true,
+		"autoAddCron": true, "autoDelCron": true,
+	},
+	"dependencies": {
+		"id": true, "name": true, "type": true, "remark": true,
+	},
+}
+
 // idsArrayEndpoints 是后端 Joi/控制器要求「JSON 数组 body」的端点（来源：ql CLI 路由元数据 body:"ids"）。
 // 模型侧 open_api 的 body schema 始终是 object，统一传 {"ids":[...]} 或 {"id":...}，
 // Core 在发往面板时按此清单精确对齐为数组 body，既守住 schema 又保证面板收到正确格式。
@@ -222,10 +249,13 @@ func precheckOpenAPI(methodRaw, pathRaw string, query, body any) (method, cleanP
 				return
 			}
 		}
-		// 青龙 2.25+ PUT envs 只接受 {id,name,value,remarks}，启停用 status 会报 "status" is not allowed
-		if bodyMap["status"] != nil || bodyMap["isDisabled"] != nil {
-			err = fmt.Errorf("PUT envs 不支持直接改 status/isDisabled（青龙 Joi 会拒绝该字段）。启用或禁用环境变量请改用 PUT envs/enable 或 PUT envs/disable，body 传对象 {\"ids\":[%v]}；修改备注或变量值请只传 remarks 或 value", str(firstNonNil(bodyMap["id"], bodyMap["ids"])))
-			return
+	case method == "PUT" && cleanPath == "envs":
+		if !hasValidID(bodyMap["id"]) && !hasValidIDs(bodyMap["ids"]) {
+			// 允许模型只给 name 时由上层只读解析 id；这里先放过有非空 name 的情况，其余拦截
+			if strings.TrimSpace(str(bodyMap["name"])) == "" {
+				err = fmt.Errorf("PUT envs 修改环境变量必须包含目标环境变量 id（或明确批量 ids）；若不知道 id，请先调用 list_envs 或 GET envs 查询后再改")
+				return
+			}
 		}
 	case method == "POST" && cleanPath == "crons":
 		if strings.TrimSpace(str(bodyMap["name"])) == "" || strings.TrimSpace(str(bodyMap["command"])) == "" ||
@@ -240,6 +270,93 @@ func precheckOpenAPI(methodRaw, pathRaw string, query, body any) (method, cleanP
 		}
 		if len(bodyMap) < 2 {
 			err = fmt.Errorf("PUT crons 除 id 外必须至少包含一个待修改字段（如 schedule、name、isDisabled）")
+			return
+		}
+	}
+
+	// POST 创建端点的 Joi 字段白名单（与 PUT 共用字段集合，去掉 id）
+	if method == "POST" && (cleanPath == "crons" || cleanPath == "envs") {
+		for _, k := range sortedKeys(bodyMap) {
+			if cleanPath == "envs" && k == "items" {
+				continue
+			}
+			if k == "id" || !openAPIPutAllowedFields[cleanPath][k] {
+				if (cleanPath == "envs" && (k == "status" || k == "isDisabled")) || (cleanPath == "crons" && (k == "isDisabled" || k == "status")) {
+					err = fmt.Errorf("POST %s 不支持启停字段 %q（Joi 会拒绝）。如需创建后默认禁用/启用，请先创建再调用 PUT %s/disable 或 PUT %s/enable（body 传 {\"ids\":[新id]}）", cleanPath, k, cleanPath, cleanPath)
+					return
+				}
+				if k == "id" {
+					continue // POST 自动分配 id，兼容模型多带 id 时忽略
+				}
+				err = fmt.Errorf("POST %s 不支持字段 %q（青龙 Joi 校验会拒绝），请去掉该字段后重试", cleanPath, k)
+				return
+			}
+		}
+	}
+
+	// PUT object-id 端点：Joi 字段白名单预检（拦截 status / isDisabled 等非法字段，在弹卡前纠正模型）
+	if method == "PUT" {
+		if allowed, ok := openAPIPutAllowedFields[cleanPath]; ok {
+			for _, k := range sortedKeys(bodyMap) {
+				if allowed[k] {
+					continue
+				}
+				idList := strings.Join(collectTargetIDs(cleanPath, queryMap, bodyMap), ", ")
+				if cleanPath == "envs" && (k == "status" || k == "isDisabled") {
+					err = fmt.Errorf("PUT envs 不支持字段 %s（启用/禁用环境变量请改用 PUT envs/enable 或 PUT envs/disable，body 传对象 {\"ids\":[%s]}）", k, idList)
+					return
+				}
+				if cleanPath == "crons" && (k == "isDisabled" || k == "status") {
+					err = fmt.Errorf("PUT crons 不支持字段 %s（启用/禁用定时任务请改用 PUT crons/enable 或 PUT crons/disable，body 传对象 {\"ids\":[%s]}，不要把改启停与改 schedule 混在一个请求里）", k, idList)
+					return
+				}
+				allowedList := make([]string, 0, len(allowed))
+				for ak := range allowed {
+					allowedList = append(allowedList, ak)
+				}
+				sort.Strings(allowedList)
+				err = fmt.Errorf("PUT %s 不支持字段 %q（青龙 Joi 白名单只允许：%s），请去掉该字段后重新调用", cleanPath, k, strings.Join(allowedList, ", "))
+				return
+			}
+			if cleanPath == "apps" {
+				if scopes, ok := bodyMap["scopes"].([]any); ok {
+					for _, s := range scopes {
+						if str(s) == "apps" {
+							err = fmt.Errorf("修改应用 scopes 时不能包含 apps 自身权限（面板限制不允许给应用授 apps scope）")
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 附加定时规则 extra_schedules 预检（支持传数组或单个表达式字符串，格式必须为合法 cron）
+	if bodyMap["extra_schedules"] != nil {
+		rawEx := bodyMap["extra_schedules"]
+		if _, isStr := rawEx.(string); !isStr {
+			if _, isArr := rawEx.([]any); !isArr {
+				err = fmt.Errorf("extra_schedules 格式应为数组，如 [{\"schedule\":\"0 10 * * *\"}]；新增一条附加规则也请放在数组里传")
+				return
+			}
+		}
+		for _, ex := range normalizeExtraScheduleStrings(rawEx) {
+			if !validCronExpr(ex) {
+				err = fmt.Errorf("附加定时规则 extra_schedules 中的表达式 %q 不合法（支持 5 段或 6 段 cron）", ex)
+				return
+			}
+		}
+		if len(normalizeExtraScheduleStrings(rawEx)) == 0 {
+			if s, ok := rawEx.(string); ok && strings.TrimSpace(s) != "" {
+				err = fmt.Errorf("extra_schedules 字符串内容无法识别为 cron 表达式")
+				return
+			}
+		}
+	}
+	// 常见错误字段名友好纠正提示
+	for _, wrongK := range []string{"extraSchedule", "extraSchedules", "extra_schedule"} {
+		if bodyMap[wrongK] != nil {
+			err = fmt.Errorf("附加定时规则的正确字段名是 extra_schedules（不是 %s），格式为数组 [{\"schedule\":\"...\"}]；不要把附加规则写到主定时 schedule 字段", wrongK)
 			return
 		}
 	}

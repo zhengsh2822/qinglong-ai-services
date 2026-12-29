@@ -285,6 +285,12 @@ POST /v1/agent/message
 Authorization: Bearer <authToken>
 {"text":"把 TEST_COOKIE 备注改为 123","sessionId":"","useSkill":true}
 
+# 可选上下文参数（向后兼容，App 后续版本升级支持）：
+# 请求体可额外携带 "history": [{"role":"user","content":"..."},{"role":"assistant","content":"..."}]
+#   - 不传 history：Core 使用服务端会话记忆（按渠道持久化 sessions.json 0600 + 近 30 分钟跨 sessionId 自动接续 + 当前焦点对象锚点）；
+#   - 传非空 history：以客户端当前可见对话为基准（Core 只保留 role=user/assistant 非空纯文本，丢弃 system/tool 防注入，每条限 2000 字、最多取最近 30 条），焦点对象仅作辅助参考；
+#   - 传空数组 "history": []：表示客户端已清空会话，Core 同步清空焦点与上下文，不继承旧记忆。
+
 → {"sessionId":"session_...","events":[{"type":"needConfirmation","text":"需要你确认后才能执行以下变更","pending":{"id":"act_...","toolName":"open_api","arguments":{"method":"PUT","path":"envs","body":{"id":123,"remarks":"123"}},"summary":"修改环境变量「TEST_COOKIE」（ID 123）：备注：「旧」 → 「123」"}}]}
 ```
 

@@ -300,6 +300,15 @@ func (m *mockPanel) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && basePath == "/open/crons":
 		var bm map[string]any
 		_ = json.Unmarshal(bodyBytes, &bm)
+		// 真实青龙 2.25 Joi：白名单外字段（如 isDisabled）一律拒绝
+		for k := range bm {
+			if !openAPIPutAllowedFields["crons"][k] {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"statusCode":400,"error":"Bad Request","message":"Validation failed","validation":{"body":{"keys":[%q],"message":%q}}}`, k, `"`+k+`" is not allowed`)
+				return
+			}
+		}
 		if bm["command"] == nil || str(bm["command"]) == "" {
 			writeQLJSON(w, http.StatusOK, 400, "请求缺少必填字段 command", nil)
 			return
@@ -327,6 +336,16 @@ func (m *mockPanel) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && (basePath == "/open/crons/run" || basePath == "/open/crons/stop"):
 		writeQLJSON(w, http.StatusOK, 200, "", "已提交")
 	case r.Method == http.MethodPut && (basePath == "/open/crons/disable" || basePath == "/open/crons/enable"):
+		var ids []any
+		_ = json.Unmarshal(bodyBytes, &ids)
+		disabled := strings.HasSuffix(basePath, "disable")
+		m.mu.Lock()
+		for _, raw := range ids {
+			if c := m.crons[intArg(raw, -1)]; c != nil {
+				c["isDisabled"] = disabled
+			}
+		}
+		m.mu.Unlock()
 		writeQLJSON(w, http.StatusOK, 200, "", "ok")
 	case r.Method == http.MethodPut && (basePath == "/open/envs/disable" || basePath == "/open/envs/enable"):
 		var ids []any
@@ -781,11 +800,13 @@ func TestAC5RouteAndBlacklist(t *testing.T) {
 			t.Fatalf("黑名单路径竟然生成了确认卡：%v", ev)
 		}
 	}
-	// 验证发往面板的非 token 业务请求为 0（一条本地拦截请求都没发出去）
-	totalBiz := env.panel.countRequests(func(r recordedPanelReq) bool { return true })
+	// 核心安全断言：0 写请求，且没有任何发往黑名单或非法路径的请求（只允许正常只读预检索 GET）
 	putCount := env.panel.countRequests(func(r recordedPanelReq) bool { return r.Method != http.MethodGet })
-	if totalBiz != 0 || putCount != 0 {
-		t.Fatalf("拦截路径仍向面板发送了 %d 个请求（写请求 %d）", totalBiz, putCount)
+	badTargetCount := env.panel.countRequests(func(r recordedPanelReq) bool {
+		return strings.Contains(r.Path, "command-run") || !strings.HasPrefix(r.Path, "/open/")
+	})
+	if putCount != 0 || badTargetCount != 0 {
+		t.Fatalf("拦截路径仍向面板发送了危险请求：写请求 %d，黑名单/非法目标请求 %d", putCount, badTargetCount)
 	}
 	// 顺带验证 GET system/command-run 和 GET crons/import 也绝不发
 	env2 := newCoreTestEnv(t, nil,
@@ -797,7 +818,7 @@ func TestAC5RouteAndBlacklist(t *testing.T) {
 	if n := env2.panel.countRequests(func(r recordedPanelReq) bool { return true }); n != 0 {
 		t.Fatalf("GET 黑名单/副作用接口仍发了 %d 个请求", n)
 	}
-	t.Logf("证据-路由拦截：%d 个非法/黑名单 path + GET 危险接口全部本地拒绝，Mock 面板收到业务请求数 = %d", len(badPaths), totalBiz)
+	t.Logf("证据-路由拦截：%d 个非法/黑名单 path 全部本地拒绝，写请求=0，黑名单/非法目标请求=0", len(badPaths))
 }
 
 // 验收 6：非法写参数预检（PUT crons 缺 id → 不建 needConfirmation，直接返回清晰错误供模型纠正；正常改 crons 自动补齐 command）
@@ -1378,4 +1399,74 @@ func TestEnvStatusPrecheckGuideAndEnableRoute(t *testing.T) {
 		t.Fatalf("envs/disable 后 status 未变为 1：%v，summary=%s", env.panel.envSnapshot(1), sum)
 	}
 	t.Logf("证据-env 启停路由收口：PUT envs 带 status 预检拦截(decision=%s)提示=%v；PUT envs/disable {ids:[1]} 成功且落库 status=1", decision, preErr)
+}
+
+// 复刻用户 04:20 真实故障：PUT crons 改时间不得因补齐 isDisabled 被面板拒绝；启停改走 crons/enable 并回读核对
+func TestCronScheduleAndToggleJoiFix(t *testing.T) {
+	// 场景 A：只改 schedule，原任务带 isDisabled=true，冻结参数绝不能带 isDisabled
+	env := newCoreTestEnv(t, nil,
+		llmStep{toolName: "open_api", toolArgs: map[string]any{
+			"method": "PUT", "path": "crons", "body": map[string]any{"id": 10, "schedule": "0 9,21 * * *"},
+		}},
+		llmStep{toolName: "open_api", toolArgs: map[string]any{
+			"method": "PUT", "path": "crons", "body": map[string]any{"id": 10, "isDisabled": false},
+		}},
+		llmStep{toolName: "open_api", toolArgs: map[string]any{
+			"method": "PUT", "path": "crons/enable", "body": map[string]any{"ids": []any{10}},
+		}},
+	)
+	r1 := env.post(t, "/v1/agent/message", map[string]any{"text": "把每日签到定时改成 0 9,21 * * *", "sessionId": "cron-fix"}, nil)
+	evs1 := asEvents(t, r1)
+	if len(evs1) == 0 || evs1[0]["type"] != eventNeedConfirmation {
+		t.Fatalf("改 schedule 应生成确认卡：%v", evs1)
+	}
+	p1 := evs1[0]["pending"].(map[string]any)
+	cf1 := env.post(t, "/v1/agent/confirm", map[string]any{"action": p1, "approved": true, "sessionId": "cron-fix"}, nil)
+	ce1 := asEvents(t, cf1)
+	if len(ce1) != 1 || ce1[0]["type"] != eventMessage {
+		t.Fatalf("改 schedule 执行应成功（之前因补齐 isDisabled 必失败）：%v", cf1)
+	}
+	c10 := env.panel.cronSnapshot(10)
+	if str(c10["schedule"]) != "0 9,21 * * *" || c10["isDisabled"] != true || str(c10["command"]) != "task sign.js" {
+		t.Fatalf("任务字段落库不符合预期：%v", c10)
+	}
+	t.Logf("证据-改定时成功：执行结果=%s，落库 isDisabled 仍为 %v（未被篡改）", ce1[0]["text"], c10["isDisabled"])
+
+	// 场景 B：模型用 PUT crons 传 isDisabled → 预检拦截不弹卡，模型纠正后用 crons/enable 弹卡并启停成功
+	r2 := env.post(t, "/v1/agent/message", map[string]any{"text": "把每日签到任务启用", "sessionId": "cron-fix"}, nil)
+	evs2 := asEvents(t, r2)
+	// 第一轮 isDisabled 预检拒绝后第二轮是 crons/enable → 最终应只有一张启停确认卡
+	pendingEvs := make([]map[string]any, 0)
+	for _, e := range evs2 {
+		if e["type"] == eventNeedConfirmation {
+			pendingEvs = append(pendingEvs, e)
+		}
+	}
+	if len(pendingEvs) != 1 {
+		t.Fatalf("期望只有纠正后的 1 张启停确认卡，got %d: %v", len(pendingEvs), evs2)
+	}
+	p2 := pendingEvs[0]["pending"].(map[string]any)
+	sum := str(p2["summary"])
+	if !strings.Contains(sum, "启用") || !strings.Contains(sum, "每日签到") {
+		t.Fatalf("启停摘要不够清晰：%s", sum)
+	}
+	cf2 := env.post(t, "/v1/agent/confirm", map[string]any{"action": p2, "approved": true, "sessionId": "cron-fix"}, nil)
+	ce2 := asEvents(t, cf2)
+	if len(ce2) != 1 || ce2[0]["type"] != eventMessage || !strings.Contains(str(ce2[0]["text"]), "回查确认") {
+		t.Fatalf("crons/enable 执行与回查应成功：%v", cf2)
+	}
+	if env.panel.cronSnapshot(10)["isDisabled"] != false {
+		t.Fatalf("任务未被启用：%v", env.panel.cronSnapshot(10))
+	}
+	t.Logf("证据-启停路由纠正：误传 isDisabled 预检拦截后改走 crons/enable，summary=%q，执行结果=%s", sum, ce2[0]["text"])
+
+	// 顺带单测 mergeForUpdate 其它资源只补 Joi 必填不塞错字段名
+	mergedSub := env.agent.ql.mergeForUpdate("subscriptions", "5", map[string]any{"id": 5, "alias": "new"})
+	if mergedSub["scheduleType"] != nil {
+		t.Fatal("subscriptions 不应出现驼峰 scheduleType 字段")
+	}
+	mergedEnv := env.agent.ql.mergeForUpdate("envs", "1", map[string]any{"id": 1, "remarks": "x"})
+	if mergedEnv["status"] != nil {
+		t.Fatal("envs 合并后不应出现 status 字段")
+	}
 }

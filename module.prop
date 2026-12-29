@@ -1,6 +1,6 @@
 id=ksu_agent_core
 name=Qinglong AI Services
-version=0.2.1
-versionCode=8
+version=0.2.8
+versionCode=15
 author=qinglong_app_glass
 description=青龙面板的常驻 AI 服务：OpenAPI 应用 token 绑定 + 写操作 100% 强制确认与回读校验 + 脱敏审计 + QQ/MCP 统一确认闭环；支持 KernelSU 模块与云服务器/Docker 部署。

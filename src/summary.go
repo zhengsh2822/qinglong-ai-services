@@ -44,11 +44,30 @@ func (a *Agent) prepareAction(tool string, args map[string]any) (publicArgs map[
 			mergedDone = true
 		}
 	}
+	extraSummaryNote := ""
+	if method == "PUT" && cleanPath == "crons" && bm["extra_schedules"] != nil {
+		id := str(bm["id"])
+		var origExtraRaw any
+		if a.ql != nil {
+			if orig := a.ql.lookupByID("crons", id); orig != nil {
+				origExtraRaw = orig["extra_schedules"]
+			}
+		}
+		mergedJSON, mergedList, isClear := mergeExtraSchedules(origExtraRaw, bm["extra_schedules"])
+		execBody["extra_schedules"] = mergedJSON
+		publicBody := deepCopyMap(bm)
+		publicBody["extra_schedules"] = deepCopyMap(map[string]any{"v": mergedJSON})["v"]
+		publicArgs["body"] = publicBody
+		extraSummaryNote = extraScheduleSummaryText(origExtraRaw, mergedList, isClear)
+	}
 	frozen["body"] = execBody
-	frozen["_patch"] = deepCopyMap(bm) // 仅用于回读核对文案判断本次改了哪些字段，不发给面板
+	frozen["_patch"] = deepCopyMap(bm)
 	execArgs = frozen
 
 	summary = buildOpenAPISummary(method, cleanPath, root, qm, bm, mergedDone, a.ql)
+	if extraSummaryNote != "" {
+		summary = strings.TrimSuffix(summary, "：") + "；" + extraSummaryNote
+	}
 	return
 }
 
@@ -69,6 +88,14 @@ func summarizeTaskAction(tool string, args map[string]any, ql *QLClient) string 
 }
 
 func buildOpenAPISummary(method, cleanPath, root string, qm, bm map[string]any, mergedDone bool, ql *QLClient) string {
+	// 启停/置顶类动作（PUT crons/enable、PUT envs/disable 等）生成具体中文摘要
+	if method == "PUT" {
+		if action, ok := statusActionLabel(cleanPath); ok {
+			ids := collectTargetIDs(cleanPath, qm, bm)
+			names := lookupNames(ql, root, ids)
+			return fmt.Sprintf("%s%s（共 %d 个：%s）", action, resourceDisplayName(root), len(ids), strings.Join(names, "、"))
+		}
+	}
 	switch root {
 	case "envs":
 		switch {
@@ -170,11 +197,17 @@ func changedFieldDescriptions(kind string, orig, bm map[string]any) []string {
 				out = append(out, fmt.Sprintf("变量值：修改变量值（新长度 %d），不展示明文", newLen))
 			}
 		case "schedule":
-			old := "（原值未知）"
-			if orig != nil {
-				old = str(orig["schedule"])
+			if orig != nil && str(orig["schedule"]) == str(newVal) {
+				out = append(out, fmt.Sprintf("主定时不变（仍为 %s）", str(newVal)))
+			} else {
+				old := "（原值未知）"
+				if orig != nil {
+					old = str(orig["schedule"])
+				}
+				out = append(out, fmt.Sprintf("主定时：%s → %s", old, str(newVal)))
 			}
-			out = append(out, fmt.Sprintf("定时：%s → %s", old, str(newVal)))
+		case "extra_schedules":
+			// 附加规则详细对比由 extraSummaryNote 提供，这里跳过原始 JSON 罗列
 		case "isDisabled", "status":
 			oldStr, newStr := statusText(kind, orig, k), statusTextVal(kind, newVal)
 			out = append(out, fmt.Sprintf("状态：%s → %s", oldStr, newStr))
@@ -306,6 +339,11 @@ func (a *Agent) verifyFrozenWrite(tool string, execArgs map[string]any, execOut 
 
 	switch root {
 	case "envs":
+		if method == "PUT" {
+			if _, isStatus := statusActionLabel(cleanPath); isStatus {
+				return verifyStatusChange(a, "envs", cleanPath, qm, bm)
+			}
+		}
 		if method == "PUT" && cleanPath == "envs" {
 			// 批量 ids
 			if ids := bodyIDStrings(bm["ids"]); len(ids) > 0 && str(bm["id"]) == "" {
@@ -392,6 +430,11 @@ func (a *Agent) verifyFrozenWrite(tool string, execArgs map[string]any, execOut 
 			return fmt.Sprintf("删除接口返回成功，但回查发现仍有 %d 个目标存在，请到面板核实。", remaining)
 		}
 	case "crons":
+		if method == "PUT" {
+			if _, isStatus := statusActionLabel(cleanPath); isStatus {
+				return verifyStatusChange(a, "crons", cleanPath, qm, bm)
+			}
+		}
 		if method == "PUT" && cleanPath == "crons" {
 			id := str(bm["id"])
 			actual := a.ql.lookupByID("crons", id)
@@ -403,8 +446,24 @@ func (a *Agent) verifyFrozenWrite(tool string, execArgs map[string]any, execOut 
 				return fmt.Sprintf("接口返回成功，但回查发现定时任务「%s」（ID %s）字段未按预期变化（当前定时 %s，状态 %s）。请检查是否有其它进程同时修改。",
 					name, id, str(actual["schedule"]), statusTextVal("crons", actual["isDisabled"]))
 			}
-			return fmt.Sprintf("已修改定时任务「%s」（ID %s）并回查确认已落库：\n当前定时：%s\n当前状态：%s",
+			res := fmt.Sprintf("已修改定时任务「%s」（ID %s）并回查确认已落库：\n当前主定时：%s\n当前状态：%s",
 				name, id, str(actual["schedule"]), statusTextVal("crons", actual["isDisabled"]))
+			showExtra := false
+			if _, ok := bm["extra_schedules"]; ok {
+				showExtra = true
+			}
+			if pm, ok := execArgs["_patch"].(map[string]any); ok && pm["extra_schedules"] != nil {
+				showExtra = true
+			}
+			if showExtra {
+				actList := normalizeExtraScheduleStrings(actual["extra_schedules"])
+				if len(actList) == 0 {
+					res += "\n当前附加定时规则：无（已全部清空）"
+				} else {
+					res += fmt.Sprintf("\n当前附加定时规则（共 %d 条）：%s", len(actList), strings.Join(actList, "；"))
+				}
+			}
+			return res
 		}
 		if method == "POST" && cleanPath == "crons" {
 			return "已提交新增定时任务并收到青龙成功响应。回查列表确认：" + a.cronExistsHint(str(bm["name"]))
@@ -495,6 +554,12 @@ func checkCronFieldsMatch(actual, bm map[string]any) bool {
 			if truthyBool(actual["isDisabled"]) != truthyBool(expected) {
 				return false
 			}
+		case "extra_schedules":
+			expList := normalizeExtraScheduleStrings(expected)
+			actList := normalizeExtraScheduleStrings(actual["extra_schedules"])
+			if !sameStringSet(expList, actList) {
+				return false
+			}
 		}
 	}
 	return true
@@ -511,4 +576,174 @@ func toIntOrStr(v any) string {
 func truthyBool(v any) bool {
 	s := strings.ToLower(strings.TrimSpace(str(v)))
 	return s == "true" || s == "1"
+}
+
+func statusActionLabel(cleanPath string) (string, bool) {
+	labels := map[string]string{
+		"crons/enable": "启用", "crons/disable": "禁用",
+		"envs/enable": "启用", "envs/disable": "禁用",
+		"crons/pin": "置顶", "crons/unpin": "取消置顶",
+		"envs/pin": "置顶", "envs/unpin": "取消置顶",
+	}
+	v, ok := labels[cleanPath]
+	return v, ok
+}
+
+// verifyStatusChange 启停操作回读核对目标对象状态确实落库。
+func verifyStatusChange(a *Agent, root, cleanPath string, qm, bm map[string]any) string {
+	action, _ := statusActionLabel(cleanPath)
+	ids := collectTargetIDs(cleanPath, qm, bm)
+	wantDisabled := strings.HasSuffix(cleanPath, "/disable")
+	mismatch := make([]string, 0)
+	verifiedNames := make([]string, 0)
+	for _, id := range ids {
+		actual := a.ql.lookupByID(root, id)
+		if actual == nil {
+			mismatch = append(mismatch, "ID "+id+" 回查不到对象")
+			continue
+		}
+		ok := true
+		if strings.HasSuffix(cleanPath, "/disable") || strings.HasSuffix(cleanPath, "/enable") {
+			if root == "crons" {
+				ok = truthyBool(actual["isDisabled"]) == wantDisabled
+			} else {
+				wantSt := 1
+				if !wantDisabled {
+					wantSt = 0
+				}
+				ok = toInt(actual["status"]) == wantSt
+			}
+		}
+		if ok {
+			verifiedNames = append(verifiedNames, fmt.Sprintf("「%s」（ID %s）", firstString(actual, "name"), id))
+		} else {
+			mismatch = append(mismatch, fmt.Sprintf("「%s」（ID %s）", firstString(actual, "name"), id))
+		}
+	}
+	if len(mismatch) > 0 {
+		return fmt.Sprintf("接口返回成功，但回查发现 %d 个对象未按预期%s：%s。请登录青龙面板核实。", len(mismatch), action, strings.Join(mismatch, "、"))
+	}
+	return fmt.Sprintf("已%s %d 个%s并回查确认状态已生效：%s", action, len(ids), resourceDisplayName(root), strings.Join(verifiedNames, "、"))
+}
+
+// normalizeExtraScheduleStrings 把 extra_schedules 兼容解析为 cron 表达式字符串列表（去重保序）。
+// 支持后端 JSON 字符串、数组元素为 {schedule} 对象或纯字符串表达式。
+func normalizeExtraScheduleStrings(v any) []string {
+	if v == nil {
+		return nil
+	}
+	if s, ok := v.(string); ok {
+		trim := strings.TrimSpace(s)
+		if trim == "" {
+			return nil
+		}
+		if strings.HasPrefix(trim, "[") {
+			var arr any
+			if json.Unmarshal([]byte(trim), &arr) == nil {
+				return normalizeExtraScheduleStrings(arr)
+			}
+		}
+		return []string{trim}
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		sch := ""
+		switch t := item.(type) {
+		case string:
+			sch = strings.TrimSpace(t)
+		case map[string]any:
+			sch = strings.TrimSpace(str(t["schedule"]))
+		}
+		if sch != "" && !seen[sch] {
+			seen[sch] = true
+			out = append(out, sch)
+		}
+	}
+	return out
+}
+
+// mergeExtraSchedules 计算 PUT crons 时 extra_schedules 的合并结果（防「加一个」把原有附加规则覆盖丢失）。
+// 规则：传空数组 [] 明确清空；若传入已包含全部原有规则视为完整替换；否则保留原有并去重追加新增。
+func mergeExtraSchedules(origRaw any, incomingRaw any) (mergedJSON []any, mergedList []string, isClear bool) {
+	origList := normalizeExtraScheduleStrings(origRaw)
+	inList := normalizeExtraScheduleStrings(incomingRaw)
+	if len(inList) == 0 {
+		return []any{}, []string{}, true
+	}
+	inSet := make(map[string]bool, len(inList))
+	for _, s := range inList {
+		inSet[s] = true
+	}
+	coversAllOrig := true
+	for _, s := range origList {
+		if !inSet[s] {
+			coversAllOrig = false
+			break
+		}
+	}
+	if coversAllOrig && len(origList) > 0 {
+		mergedList = inList
+	} else {
+		// 保留原有顺序 + 追加新规则（若原有为空也自然等于 inList）
+		seen := map[string]bool{}
+		for _, s := range origList {
+			if !seen[s] {
+				seen[s] = true
+				mergedList = append(mergedList, s)
+			}
+		}
+		for _, s := range inList {
+			if !seen[s] {
+				seen[s] = true
+				mergedList = append(mergedList, s)
+			}
+		}
+	}
+	mergedJSON = make([]any, 0, len(mergedList))
+	for _, sch := range mergedList {
+		mergedJSON = append(mergedJSON, map[string]any{"schedule": sch})
+	}
+	return mergedJSON, mergedList, false
+}
+
+func extraScheduleSummaryText(origRaw any, mergedList []string, isClear bool) string {
+	origList := normalizeExtraScheduleStrings(origRaw)
+	origSet := map[string]bool{}
+	for _, s := range origList {
+		origSet[s] = true
+	}
+	added := make([]string, 0)
+	for _, s := range mergedList {
+		if !origSet[s] {
+			added = append(added, s)
+		}
+	}
+	if isClear {
+		return fmt.Sprintf("附加定时规则：清空原有 %d 条附加规则", len(origList))
+	}
+	if len(added) > 0 {
+		return fmt.Sprintf("附加定时规则：原有 %d 条 → 调整后共 %d 条；新增 [%s]（原有附加规则已保留）", len(origList), len(mergedList), strings.Join(added, "、"))
+	}
+	return fmt.Sprintf("附加定时规则：由 %d 条调整为 %d 条（[%s]）", len(origList), len(mergedList), strings.Join(mergedList, "、"))
+}
+
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := map[string]bool{}
+	for _, s := range a {
+		m[s] = true
+	}
+	for _, s := range b {
+		if !m[s] {
+			return false
+		}
+	}
+	return true
 }

@@ -26,6 +26,7 @@ type pendingRecord struct {
 	Status          string         `json:"status"` // pending / processing / done / rejected / expired / void
 	ResultType      string         `json:"resultType,omitempty"`
 	ResultText      string         `json:"resultText,omitempty"`
+	FinishedAt      int64          `json:"finishedAt,omitempty"`
 
 	execSig string `json:"-"`
 }
@@ -276,6 +277,7 @@ func (pm *pendingManager) consumeItem(refID, channel, sessionKey string, approve
 			rec.Status = "rejected"
 			rec.ResultType = eventMessage
 			rec.ResultText = "已取消：" + rec.Summary + "（未修改面板任何数据）"
+			rec.FinishedAt = now
 			pm.saveLocked()
 			return pendingConsume{outcome: "cancelled", rec: clonePending(rec), extra: extra}
 		}
@@ -303,7 +305,44 @@ func (pm *pendingManager) finish(id, resultType, resultText string) {
 	r.Status = "done"
 	r.ResultType = resultType
 	r.ResultText = truncateRunes(resultText, 2000)
+	r.FinishedAt = time.Now().UnixMilli()
 	pm.saveLocked()
+}
+
+// findLatestForSession 返回该会话最近创建的一条确认记录（不限状态），用于追问/口头确认防误判。
+func (pm *pendingManager) findLatestForSession(sessionKey string) *pendingRecord {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	var best *pendingRecord
+	for _, r := range pm.items {
+		if r.SessionKey != sessionKey {
+			continue
+		}
+		if best == nil || r.CreatedAt > best.CreatedAt {
+			best = r
+		}
+	}
+	return clonePending(best)
+}
+
+// findRecentExecutedBySig 查找指定会话内最近一段时间内已成功执行过相同参数的 pending（防重复弹卡/重复执行）。
+func (pm *pendingManager) findRecentExecutedBySig(sessionKey, execSig string, maxAge time.Duration) *pendingRecord {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	cutoff := time.Now().Add(-maxAge).UnixMilli()
+	var best *pendingRecord
+	for _, r := range pm.items {
+		if r.SessionKey != sessionKey || r.execSig != execSig {
+			continue
+		}
+		if r.Status != "done" || r.ResultType != eventMessage || r.FinishedAt < cutoff {
+			continue
+		}
+		if best == nil || r.FinishedAt > best.FinishedAt {
+			best = r
+		}
+	}
+	return clonePending(best)
 }
 
 // cleanupTerminal 定期清理超过保留窗口的终态 pending 记录，避免文件无限增长。

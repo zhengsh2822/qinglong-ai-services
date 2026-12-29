@@ -242,11 +242,12 @@ func (a *Agent) handleMessageHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Text      string   `json:"text"`
-		SessionID any      `json:"sessionId"`
-		UseSkill  *bool    `json:"useSkill,omitempty"`
-		Scopes    []string `json:"scopes,omitempty"`
-		Channel   string   `json:"channel,omitempty"`
+		Text      string          `json:"text"`
+		SessionID any             `json:"sessionId"`
+		UseSkill  *bool           `json:"useSkill,omitempty"`
+		Scopes    []string        `json:"scopes,omitempty"`
+		Channel   string          `json:"channel,omitempty"`
+		History   json.RawMessage `json:"history,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求体不是合法 JSON"})
@@ -271,7 +272,8 @@ func (a *Agent) handleMessageHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	channel = normalizeChannel(channel)
 
-	respSID, events := a.HandleMessageWithChannel(channel, reqSID, req.Text, req.UseSkill, req.Scopes)
+	clientHist, histProvided := parseClientHistory(req.History)
+	respSID, events := a.HandleMessageWithOptions(channel, reqSID, req.Text, req.UseSkill, req.Scopes, clientHist, histProvided)
 	if events == nil {
 		events = []Event{}
 	}
